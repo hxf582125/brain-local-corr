@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brain-local-corr"
+version = "0.1.0"
+description = "WorldQuant BRAIN 本地相关性独立服务：可复用内核包 + 常驻 HTTP API"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "pandas>=2.3.0,<3.0.0",
+    "requests>=2.34.0,<3.0.0",
+    "SQLAlchemy>=2.0,<3.0",
+    "PyMySQL>=1.1,<2.0",
+    "python-dotenv>=1.2.0,<2.0.0",
+    "fastapi>=0.110,<1.0",
+    "uvicorn>=0.29,<1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

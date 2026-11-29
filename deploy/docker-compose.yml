@@ -1,0 +1,15 @@
+services:
+  brain-local-corr:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8900:8900"
+    env_file: ../.env
+    environment:
+      # 容器内通过网关访问宿主机 MySQL；.env 里的 localhost 仅用于本机裸跑。
+      DB_HOST: host.docker.internal
+    restart: unless-stopped
+    extra_hosts:
+      # 容器内访问宿主机 MySQL
+      - "host.docker.internal:host-gateway"

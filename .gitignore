@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+.conda/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 凭据与本地数据
+.env
+.env.local
+.env.*.local
+*.db
+*.sqlite3
+*.log
+brain_cache/
