@@ -1,0 +1,18 @@
+# 凭据与本地数据（env_file 由 compose 运行时注入，不进镜像）
+.env
+.env.local
+.env.*.local
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+.conda/
+build/
+dist/
+
+# 版本控制与日志
+.git/
+*.log

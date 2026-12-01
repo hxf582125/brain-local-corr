@@ -9,7 +9,32 @@ services:
     environment:
       # 容器内通过网关访问宿主机 MySQL；.env 里的 localhost 仅用于本机裸跑。
       DB_HOST: host.docker.internal
-    restart: unless-stopped
+    restart: always
     extra_hosts:
       # 容器内访问宿主机 MySQL
+      - "host.docker.internal:host-gateway"
+
+  brain-local-corr-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    # 同一镜像，覆盖启动命令跑 MCP streamable-http（默认路径 /mcp，端口 8901）
+    command:
+      - "python"
+      - "-m"
+      - "brain_local_corr.cli"
+      - "mcp"
+      - "--transport"
+      - "streamable-http"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8901"
+    ports:
+      - "8901:8901"
+    env_file: ../.env
+    environment:
+      DB_HOST: host.docker.internal
+    restart: always
+    extra_hosts:
       - "host.docker.internal:host-gateway"

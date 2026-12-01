@@ -10,5 +10,8 @@ python-dotenv>=1.2.0,<2.0.0
 fastapi>=0.110,<1.0
 uvicorn[standard]>=0.29,<1.0
 
+# MCP 服务层（agent 工具接入；2.x 的 MCPServer，传输参数在 run() 上）
+mcp>=2.2.0,<3.0.0
+
 # 开发/测试（可选）
 # pytest>=8.0
