@@ -77,6 +77,35 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(service._repo.upsert_sync_alpha.call_args.args[1], "ready")
         service._repo.replace_snapshot.assert_not_called()
 
+    def test_pool_merges_personal_pc_references_from_local_cache(self):
+        """平台实测 PC 回写落在 local_correlation_cache，这一路必须并入参考池。
+
+        漏掉会让参考池变小、下界被系统性低估，预筛精度下降。
+        """
+        service = make_service()
+        shared = ({"settings": {"region": "USA"}}, pnl([0, 2, 6, 12]), 0.8)
+        personal = ({"id": "known", "settings": {"region": "USA"}}, pnl([0, 1, 3, 6]), 0.9)
+        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 1)
+        service._repo.load_personal_pc_references.return_value = [personal]
+
+        alphas, pnls, references = service._ensure_pool("USA")
+
+        self.assertEqual(len(references), 2)
+        self.assertIn(personal, references)
+        self.assertIn(shared, references)
+        service._repo.load_personal_pc_references.assert_called_once_with("account", "USA")
+
+    def test_pool_skips_personal_references_when_prodmemo_pool_is_empty(self):
+        """ProdMemo 无数据时回退到 local_correlation_cache 整池，不再重复合并个人参考。"""
+        service = make_service()
+        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
+        service._repo.load_local_cache.return_value = ({}, {}, [("ref", pnl([1, 2]), 0.7)])
+
+        _alphas, _pnls, references = service._ensure_pool("USA")
+
+        self.assertEqual(len(references), 1)
+        service._repo.load_personal_pc_references.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

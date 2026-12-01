@@ -76,10 +76,15 @@ class CorrelationService:
         account = self.account()
         alphas, pnls, references, personal_count, shared_count = self._repo.load_prodmemo_mysql(account, region)
         if pnls or references:
+            # 平台实测 PC 的回写落在 local_correlation_cache，不在 ProdMemo 镜像里；
+            # 这一路同样参与下界计算，漏掉会让参考池变小、下界被系统性低估。
+            personal_refs = self._repo.load_personal_pc_references(account, region)
+            references = references + personal_refs
             self._pools[region] = (alphas, pnls, references, "prodmemo_mysql")
             self._log(
                 f"本地相关性使用 MySQL ProdMemo {region} 缓存: "
-                f"个人 Alpha {len(alphas)} 条，个人/共享 PC参考 {personal_count}/{shared_count} 条"
+                f"个人 Alpha {len(alphas)} 条，个人/共享 PC参考 {personal_count}/{shared_count} 条，"
+                f"补充本地缓存个人 PC参考 {len(personal_refs)} 条"
             )
             return alphas, pnls, references
 

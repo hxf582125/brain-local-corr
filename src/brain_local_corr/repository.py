@@ -117,6 +117,45 @@ class Repository:
 
     # ---- 本地缓存读取（sync 完成后的清单池）----
 
+    def load_personal_pc_references(self, account: str, region: str):
+        """读取 local_correlation_cache 中已知的个人平台 PC 参考。
+
+        提交链路把平台实测 PC 回写到这里（不在 ProdMemo 镜像里），
+        这些参考同样参与下界计算；漏掉会让参考池变小、下界被系统性低估。
+        只取带 region 标注的行，避免把其它地区的历史记录混进来。
+        """
+        references: list = []
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT alpha_id, alpha_json, pnl_json, prod_corr "
+                        "FROM local_correlation_cache WHERE account_id=:account"
+                    ),
+                    {"account": account},
+                ).fetchall()
+        except ProgrammingError as exc:
+            if not _table_missing(exc):
+                raise
+            return references
+        for row in rows:
+            if row.alpha_id == SNAPSHOT_MARKER or row.prod_corr is None:
+                continue
+            if not (-1 <= row.prod_corr <= 1):
+                continue
+            alpha = _json_value(row.alpha_json) if row.alpha_json else None
+            if not isinstance(alpha, dict):
+                continue
+            # 参考必须带 region，否则无法按地区过滤；缺失的旧记录直接跳过。
+            row_region = str((alpha.get("settings") or {}).get("region") or "").upper()
+            if row_region != region.upper():
+                continue
+            pnl = _json_value(row.pnl_json) if row.pnl_json else None
+            if not isinstance(pnl, dict) or not isinstance(pnl.get("records"), list):
+                continue
+            references.append((alpha, pnl, row.prod_corr))
+        return references
+
     def load_local_cache(self, account: str):
         with self.engine.connect() as conn:
             rows = conn.execute(

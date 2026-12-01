@@ -8,7 +8,7 @@ python-dotenv>=1.2.0,<2.0.0
 
 # HTTP 服务层
 fastapi>=0.110,<1.0
-uvicorn>=0.29,<1.0
+uvicorn[standard]>=0.29,<1.0
 
 # 开发/测试（可选）
 # pytest>=8.0
