@@ -150,6 +150,20 @@ curl http://localhost:8900/correlation/status
 | `region` | string | 是 | 地区码（如 `USA`），非空，内部转大写 |
 | `pnl` | object \| null | 否 | 调用方已从平台取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时直接用于计算，不再回源，避免重复消耗账号配额 |
 
+**`pnl` 字段约定（可选，用于复用已取回的序列）**
+
+- 结构与平台 `/alphas/{id}/recordsets/pnl` 响应体一致，只需含 `records`：
+
+  ```json
+  {"records": [["2022-01-03", 0.123], ["2022-01-04", -0.051], ["2022-01-05", 0.088]]}
+  ```
+
+  - 每条 `[date, value]`：`date` 为 `YYYY-MM-DD` 字符串（取前 10 位），`value` 为当日 PnL 数值；`null`、非有限值、非法日期的行会被跳过。
+  - 至少 2 条有效记录才算有效；不足则忽略该入参，回退到本地缓存 / 进程内缓存 / 实时回源。
+- 来源：可直接放 `get_alpha_pnl`、`fetch_multi_simulation_result` 取回的平台响应体（`schema` 等多余字段会被忽略）；若调用方手里是转换后的序列（returns 列表、数组等），需包装回上述 `records` 结构再传入。
+- 作用域：传入 PnL 仅当次计算使用，**不写入**本地缓存表；同一批内重复预检由服务端进程内缓存复用。
+- 兼容性：不传 `pnl` 或传 `null`，行为与旧版完全一致（本地池命中用本地池，缺失才回源）。
+
 **200 响应**：
 
 | 字段 | 类型 | 说明 |
@@ -164,6 +178,14 @@ curl http://localhost:8900/correlation/status
 curl -X POST http://localhost:8900/correlation/calculate \
   -H "Content-Type: application/json" \
   -d '{"alpha_id": "12345", "region": "USA"}'
+```
+
+传入已取回的 PnL（不回源）：
+
+```bash
+curl -X POST http://localhost:8900/correlation/calculate \
+  -H "Content-Type: application/json" \
+  -d '{"alpha_id": "12345", "region": "USA", "pnl": {"records": [["2022-01-03", 0.123], ["2022-01-04", -0.051]]}}'
 ```
 
 ```json
@@ -395,7 +417,7 @@ url = "http://localhost:8901/mcp"
 | --- | --- | --- | --- |
 | `alpha_id` | string | 是 | 目标 Alpha ID，非空 |
 | `region` | string | 是 | 地区码（如 `USA`），非空，内部转大写 |
-| `pnl` | object \| null | 否 | 调用方已取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时不再回源 |
+| `pnl` | object \| null | 否 | 调用方已取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时不再回源。字段格式、有效判定与作用域同 [`/correlation/calculate` 的 `pnl` 约定](#post-correlationcalculate) |
 
 返回 `{"pool", "self", "prod_lower_bound"}`：各项为 `[-1, 1]` 的相关性（保留 4 位小数），无有效样本时为 `null`。字段含义同 `/correlation/calculate`。
 
