@@ -9,6 +9,7 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from . import auth
 from .config import AppConfig, load_config
 from .service import CorrelationService
 
@@ -16,6 +17,9 @@ from .service import CorrelationService
 class CalculateRequest(BaseModel):
     alpha_id: str = Field(..., min_length=1)
     region: str = Field(..., min_length=1)
+    # 调用方已从平台取回的 PnL（{"records": [[date, value], ...]}）；
+    # 传入且序列有效时直接用于计算，不再回源，避免重复消耗账号配额。
+    pnl: dict | None = Field(default=None)
 
 
 class SaveReferenceRequest(BaseModel):
@@ -39,6 +43,8 @@ def _error(status_code: int, code: str, message: str) -> HTTPException:
 
 def _map_exc(exc: Exception) -> HTTPException:
     text = str(exc)
+    if isinstance(exc, auth.UpstreamRateLimited):
+        return _error(502, "UPSTREAM_RATE_LIMITED", text)
     if isinstance(exc, ValueError):
         if "尚未同步" in text or "不完整" in text:
             return _error(409, "CACHE_NOT_READY", text)
@@ -71,7 +77,7 @@ def create_app(config: AppConfig | None = None, service: CorrelationService | No
     @app.post("/correlation/calculate")
     def calculate(request: CalculateRequest) -> dict:
         try:
-            return service.calculate(request.alpha_id, request.region)
+            return service.calculate(request.alpha_id, request.region, request.pnl)
         except Exception as exc:
             raise _map_exc(exc)
 

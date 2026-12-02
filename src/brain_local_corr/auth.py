@@ -47,12 +47,44 @@ def _authenticate(session: requests.Session) -> requests.Response:
         return response
 
 
+class UpstreamUnavailable(RuntimeError):
+    """上游 BRAIN 不可用（网络/超时/5xx/登录失败等），上层按 502 处理。"""
+
+
+class UpstreamRateLimited(UpstreamUnavailable):
+    """上游 BRAIN 限流（429）。调用方应退避后重试或走降级，不要当作硬失败。"""
+
+
+# 重试次数与单次请求超时：对齐旧本地实现的 4 次退避 / 30s 超时。
+_MAX_RETRIES = 4
+_REQUEST_TIMEOUT = 30.0
+# 429/5xx 等待封顶：平台 Retry-After 可能给出几千秒，同步请求不能照睡，
+# 超过封顶就按不可用快速失败，交由上层降级，避免挂到客户端读超时。
+_RETRY_CAP_SECONDS = 30.0
+
+
+def _remaining_quota(headers) -> int | None:
+    """读取小时配额余量；响应头缺失或不可解析时返回 None。"""
+    for name in ("RateLimit-Remaining", "X-RateLimit-Remaining-Hour"):
+        value = headers.get(name)
+        if value is not None:
+            try:
+                return int(float(value))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
     active_session = session
-    for attempt in range(4):
-        wait = 2 ** attempt
+    last_attempt = _MAX_RETRIES - 1
+    refresh_attempt = 0
+    rate_limited = False
+    reason = "请求未发出"
+    for attempt in range(_MAX_RETRIES):
+        wait = min(2 ** attempt, _RETRY_CAP_SECONDS)
         try:
-            response = active_session.get(url, timeout=30, **kwargs)
+            response = active_session.get(url, timeout=_REQUEST_TIMEOUT, **kwargs)
         except (requests.Timeout, requests.ConnectionError) as exc:
             reason = type(exc).__name__
         else:
@@ -64,7 +96,8 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
                     # BRAIN 可能在数据准备期间返回 HTTP 200 和空响应体。
                     reason += "，响应为空或不是有效 JSON"
             elif response.status_code == 401 and refresh_session is not None:
-                if attempt == 3:
+                # 401 刷新独立计数，最多刷新 3 次，不随普通重试次数放大。
+                if refresh_attempt >= 3:
                     response.raise_for_status()
                 try:
                     active_session = refresh_session()
@@ -73,22 +106,32 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
                 except Exception as exc:
                     reason += f"，session 刷新失败: {exc}"
                 else:
+                    refresh_attempt += 1
                     if log is not None:
-                        log(f"{url} 返回 HTTP 401，刷新 BRAIN session 后重试 ({attempt + 1}/3)")
+                        log(f"{url} 返回 HTTP 401，刷新 BRAIN session 后重试 ({refresh_attempt}/3)")
                     continue
             elif response.status_code not in (202, 204, 408, 429, 500, 502, 503, 504):
                 response.raise_for_status()
+            if response.status_code == 429:
+                rate_limited = True
+                # 小时配额已尽：继续重试只会白白烧额度，直接快速失败交由上层退避。
+                remaining = _remaining_quota(response.headers)
+                if remaining is not None and remaining <= 0:
+                    break
             try:
                 retry_after = float(response.headers.get("Retry-After", "0"))
             except ValueError:
                 retry_after = 0
             if math.isfinite(retry_after):
-                wait = max(wait, retry_after)
-        if attempt < 3:
+                wait = min(max(wait, retry_after), _RETRY_CAP_SECONDS)
+        if attempt < last_attempt:
             if log is not None:
-                log(f"{url} 返回 {reason}，{wait:g} 秒后重试 ({attempt + 1}/3)")
+                log(f"{url} 返回 {reason}，{wait:g} 秒后重试 ({attempt + 1}/{last_attempt})")
             time.sleep(wait)
-    raise RuntimeError(f"{url} 重试后仍不可用：{reason}")
+    message = f"{url} 重试后仍不可用：{reason}"
+    if rate_limited:
+        raise UpstreamRateLimited(message)
+    raise UpstreamUnavailable(message)
 
 
 def account_id(session, *, log=None) -> str:

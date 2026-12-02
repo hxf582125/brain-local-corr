@@ -31,6 +31,27 @@ class AuthTests(unittest.TestCase):
         self.assertIn("HTTP 200", log.call_args.args[0])
         self.assertIn("/alphas/alpha/recordsets/pnl", log.call_args.args[0])
 
+    def test_429_retry_after_is_capped_and_gives_up(self):
+        responses = []
+        for _ in range(auth._MAX_RETRIES):
+            response = Response()
+            response.status_code = 429
+            response.url = f"{auth.API}/alphas/alpha/recordsets/pnl"
+            response.headers["Retry-After"] = "2347"
+            responses.append(response)
+        session, log = Mock(), Mock()
+        session.get.side_effect = responses
+
+        with patch.object(auth.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "重试后仍不可用"):
+                auth.get_json(session, f"{auth.API}/alphas/alpha/recordsets/pnl", log=log)
+
+        self.assertEqual(session.get.call_count, auth._MAX_RETRIES)
+        # 平台给出几千秒的 Retry-After，等待必须封顶到 _RETRY_CAP_SECONDS，不能照睡。
+        waited = [call.args[0] for call in sleep.call_args_list]
+        self.assertTrue(waited)
+        self.assertTrue(all(w <= auth._RETRY_CAP_SECONDS for w in waited))
+
     def test_fetch_pnl_retries_401_three_times_with_refreshed_session(self):
         unauthorized = []
         for _ in range(4):

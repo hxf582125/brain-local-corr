@@ -106,6 +106,48 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(references), 1)
         service._repo.load_personal_pc_references.assert_not_called()
 
+    def _empty_pool(self, service: CorrelationService) -> None:
+        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
+        service._repo.load_personal_pc_references.return_value = []
+        service._repo.load_local_cache.return_value = ({}, {}, [])
+
+    def test_calculate_uses_provided_pnl_without_fetching_upstream(self):
+        """调用方传入有效 PnL 时直接计算，不再回源平台。"""
+        service = make_service()
+        self._empty_pool(service)
+
+        with patch.object(auth, "fetch_pnl") as fetch:
+            result = service.calculate("new-alpha", "USA", pnl=pnl([1, 2, 3, 4]))
+
+        fetch.assert_not_called()
+        self.assertIn("pool", result)
+        self.assertIn("self", result)
+        self.assertIn("prod_lower_bound", result)
+
+    def test_calculate_caches_fetched_pnl_in_memory_without_refetch(self):
+        """回源成功的 PnL 进进程内缓存，一批内重复预检不再回源。"""
+        service = make_service()
+        self._empty_pool(service)
+
+        with patch.object(auth, "fetch_pnl", return_value=pnl([1, 2, 3, 4])) as fetch:
+            service.calculate("alpha-1", "USA")
+            service.calculate("alpha-1", "USA")
+
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_calculate_circuits_after_rate_limited_and_skips_refetch(self):
+        """回源撞 429 后进入短 TTL 熔断，冷却期内重复预检不再回源。"""
+        service = make_service()
+        self._empty_pool(service)
+
+        with patch.object(auth, "fetch_pnl", side_effect=auth.UpstreamRateLimited("HTTP 429")) as fetch:
+            with self.assertRaises(auth.UpstreamRateLimited):
+                service.calculate("alpha-2", "USA")
+            with self.assertRaises(auth.UpstreamRateLimited):
+                service.calculate("alpha-2", "USA")
+
+        self.assertEqual(fetch.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

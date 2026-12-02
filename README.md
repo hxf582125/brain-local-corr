@@ -76,7 +76,8 @@ finally:
   | --- | --- | --- |
   | 400 | `BAD_REQUEST` | 参数或业务校验失败（地区/PnL 不足、无目标 PnL、详情无效等） |
   | 409 | `CACHE_NOT_READY` | 本地缓存尚未同步或数据不完整，需先调 `/correlation/sync` |
-  | 502 | `UPSTREAM_BRAIN` | 上游 BRAIN 不可用（登录失败、请求异常等） |
+  | 502 | `UPSTREAM_BRAIN` | 上游 BRAIN 不可用（登录失败、请求异常、5xx 等） |
+  | 502 | `UPSTREAM_RATE_LIMITED` | 上游 BRAIN 限流（429），应退避后重试或走降级，不要当作硬失败 |
   | 422 | — | 请求体未通过 Pydantic 校验（字段缺失、类型错误），返回 FastAPI 默认 `detail` 列表 |
 
 - **region**：字符串，按平台地区填写（如 `USA`、`EUR`、`CHN`）；内部统一转大写，空串会报 400。
@@ -139,7 +140,7 @@ curl http://localhost:8900/correlation/status
 
 ### POST `/correlation/calculate`
 
-计算目标 Alpha 与参考池的本地相关性。目标 PnL 优先取本地缓存，缺失时实时从 BRAIN 拉取；4 年时间窗，Pool / Self 分组，下界按已知平台 PC 参考推算。
+计算目标 Alpha 与参考池的本地相关性。目标 PnL 来源依次为：调用方传入值 → 进程内短期缓存 → 本地缓存池 → 实时回源 BRAIN；4 年时间窗，Pool / Self 分组，下界按已知平台 PC 参考推算。回源并发受限，撞 429 会进入短 TTL 熔断，冷却期内重复预检直接返回限流错误。
 
 **请求体**：
 
@@ -147,6 +148,7 @@ curl http://localhost:8900/correlation/status
 | --- | --- | --- | --- |
 | `alpha_id` | string | 是 | 目标 Alpha ID，非空 |
 | `region` | string | 是 | 地区码（如 `USA`），非空，内部转大写 |
+| `pnl` | object \| null | 否 | 调用方已从平台取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时直接用于计算，不再回源，避免重复消耗账号配额 |
 
 **200 响应**：
 
@@ -168,7 +170,7 @@ curl -X POST http://localhost:8900/correlation/calculate \
 {"pool": 0.3125, "self": 0.4021, "prod_lower_bound": 0.1877}
 ```
 
-**可能错误**：400（地区或 PnL 不足）、409（缓存未同步/不完整）、502（上游 BRAIN 不可用）。
+**可能错误**：400（地区或 PnL 不足）、409（缓存未同步/不完整）、502 `UPSTREAM_BRAIN`（上游不可用）、502 `UPSTREAM_RATE_LIMITED`（上游 429 限流，应退避后重试或走降级）。
 
 ---
 
@@ -387,12 +389,13 @@ url = "http://localhost:8901/mcp"
 
 ### 工具参数与返回
 
-**`calculate_correlation(alpha_id, region)`**
+**`calculate_correlation(alpha_id, region, pnl=None)`**
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `alpha_id` | string | 是 | 目标 Alpha ID，非空 |
 | `region` | string | 是 | 地区码（如 `USA`），非空，内部转大写 |
+| `pnl` | object \| null | 否 | 调用方已取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时不再回源 |
 
 返回 `{"pool", "self", "prod_lower_bound"}`：各项为 `[-1, 1]` 的相关性（保留 4 位小数），无有效样本时为 `null`。字段含义同 `/correlation/calculate`。
 
@@ -432,10 +435,10 @@ url = "http://localhost:8901/mcp"
 工具失败时不抛异常，统一返回：
 
 ```json
-{"error": {"code": "BAD_REQUEST | CACHE_NOT_READY | UPSTREAM_BRAIN", "message": "说明"}}
+{"error": {"code": "BAD_REQUEST | CACHE_NOT_READY | UPSTREAM_BRAIN | UPSTREAM_RATE_LIMITED", "message": "说明"}}
 ```
 
-`code` 与 HTTP 层一致：`BAD_REQUEST` 参数/业务校验失败，`CACHE_NOT_READY` 缓存尚未同步或不完整，`UPSTREAM_BRAIN` 上游 BRAIN 不可用。MCP 不以 HTTP 状态码表达，仅用上述错误码字符串区分。
+`code` 与 HTTP 层一致：`BAD_REQUEST` 参数/业务校验失败，`CACHE_NOT_READY` 缓存尚未同步或不完整，`UPSTREAM_BRAIN` 上游 BRAIN 不可用，`UPSTREAM_RATE_LIMITED` 上游 429 限流（退避后重试或降级）。MCP 不以 HTTP 状态码表达，仅用上述错误码字符串区分。
 
 > MCP 进程内持有一份内核实例，内存池按 region 缓存，生命周期随进程结束；stdio 每次拉起都是全新实例，streamable-http 则常驻。与 HTTP 服务之间不共享内存池，各自从 MySQL 缓存加载。
 

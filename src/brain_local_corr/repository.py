@@ -58,6 +58,9 @@ class Repository:
             db_config.sqlalchemy_url(),
             pool_pre_ping=True,
             pool_recycle=3600,
+            pool_size=db_config.pool_size,
+            max_overflow=db_config.max_overflow,
+            pool_timeout=db_config.pool_timeout,
         )
 
     def close(self) -> None:

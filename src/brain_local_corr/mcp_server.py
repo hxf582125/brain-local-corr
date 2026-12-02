@@ -18,6 +18,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from . import auth
 from .config import AppConfig, load_config
 from .service import CorrelationService
 
@@ -36,6 +37,8 @@ def _error(code: str, message: str) -> dict[str, Any]:
 def _map_exc(exc: Exception) -> dict[str, Any]:
     """把内核异常映射为与 HTTP 层一致的错误 dict。"""
     text = str(exc)
+    if isinstance(exc, auth.UpstreamRateLimited):
+        return _error("UPSTREAM_RATE_LIMITED", text)
     if isinstance(exc, ValueError):
         if "尚未同步" in text or "不完整" in text:
             return _error("CACHE_NOT_READY", text)
@@ -52,15 +55,19 @@ def build_server(service: CorrelationService) -> MCPServer:
     server = MCPServer(_SERVER_NAME, instructions=_INSTRUCTIONS)
 
     @server.tool()
-    def calculate_correlation(alpha_id: str, region: str) -> dict[str, Any]:
+    def calculate_correlation(
+        alpha_id: str, region: str, pnl: dict | None = None
+    ) -> dict[str, Any]:
         """计算目标 Alpha 的本地相关性。
 
-        目标 PnL 优先取本地缓存，缺失时实时从 BRAIN 拉取；4 年时间窗，
-        Pool / Self 分组，下界按已知平台 PC 参考推算。
+        目标 PnL 优先用传入值 / 本地缓存 / 进程内短期缓存，均缺失时才实时从
+        BRAIN 拉取；4 年时间窗，Pool / Self 分组，下界按已知平台 PC 参考推算。
 
         Args:
             alpha_id: 目标 Alpha ID，非空。
             region: 地区码（如 USA、EUR、CHN），非空，内部转大写。
+            pnl: 调用方已从平台取回的 PnL（``{"records": [[date, value], ...]}``），
+                传入且序列有效时不再回源，避免重复消耗账号配额；可不传。
 
         Returns:
             ``{"pool", "self", "prod_lower_bound"}``：各项为 [-1, 1] 的相关性
@@ -68,7 +75,7 @@ def build_server(service: CorrelationService) -> MCPServer:
             ``{"error": {"code", "message"}}``。
         """
         try:
-            return service.calculate(alpha_id, region)
+            return service.calculate(alpha_id, region, pnl)
         except Exception as exc:  # noqa: BLE001 - 边界统一转错误 dict
             return _map_exc(exc)
 

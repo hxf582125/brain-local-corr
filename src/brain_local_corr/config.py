@@ -16,6 +16,9 @@ class DatabaseConfig:
     user: str
     password: str
     name: str
+    pool_size: int = 5
+    max_overflow: int = 10
+    pool_timeout: int = 30
 
     def sqlalchemy_url(self) -> str:
         # 密码含 @、逗号、点等特殊字符时必须 URL 编码。
@@ -58,6 +61,9 @@ def load_config(env_file: str | None = None) -> AppConfig:
         user=_env("DB_USER", "root"),
         password=_env("DB_PASSWORD", ""),
         name=_env("DB_NAME", "brain_local"),
+        pool_size=int(_env("DB_POOL_SIZE", "5") or "5"),
+        max_overflow=int(_env("DB_POOL_MAX_OVERFLOW", "10") or "10"),
+        pool_timeout=int(_env("DB_POOL_TIMEOUT", "30") or "30"),
     )
     brain = BrainConfig(
         email=_env("BRAIN_EMAIL"),
