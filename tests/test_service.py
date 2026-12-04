@@ -148,6 +148,35 @@ class ServiceTests(unittest.TestCase):
 
         self.assertEqual(fetch.call_count, 1)
 
+    def test_session_rebuilt_after_ttl(self):
+        """自建会话超过 TTL 后，下次取用前主动重建，不等被动 401/429。"""
+        config = AppConfig(
+            db=DatabaseConfig(host="localhost", port=3306, user="root", password="x", name="brain_local"),
+            brain=BrainConfig(email="e", password="p", session_ttl_seconds=60),
+            service_host="0.0.0.0",
+            service_port=8900,
+            log_level="INFO",
+        )
+        service = CorrelationService(config)
+        service._repo = Mock()
+        s1, s2 = Mock(), Mock()
+        with patch.object(auth, "create_session", side_effect=[s1, s2]) as create:
+            first = service._get_session()
+            service._session_created_at -= 3600  # 拨到 TTL 之外
+            second = service._get_session()
+
+        self.assertIs(first, s1)
+        self.assertIs(second, s2)
+        self.assertEqual(create.call_count, 2)
+        service.close()
+
+    def test_external_session_is_not_managed_by_ttl(self):
+        """注入的外部会话生命周期归调用方，服务端不按 TTL 重建。"""
+        service = make_service()  # 注入 Mock 外部会话
+        service._session_created_at = None
+        external = service._get_session()
+        self.assertIs(external, service._external_session)
+
 
 if __name__ == "__main__":
     unittest.main()

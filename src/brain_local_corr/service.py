@@ -38,6 +38,8 @@ class CorrelationService:
         self._refresh_session = refresh_session
         self._log = log or (lambda message: print(message, flush=True))
         self._session: requests.Session | None = None
+        # 自建会话的创建时刻（monotonic）；用于到期前主动重建，注入的外部会话不管生命周期。
+        self._session_created_at: float | None = None
         self._account: str | None = None
         # region -> (alphas, pnls, references, source)
         self._pools: dict[str, tuple[dict, dict, list, str]] = {}
@@ -55,16 +57,30 @@ class CorrelationService:
 
     # ---- 会话与账号 ----
 
+    def _create_session_locked(self) -> requests.Session:
+        if not self._config.brain.configured:
+            raise RuntimeError("未提供 BRAIN 凭据，也未注入已登录会话")
+        session = auth.create_session(self._config.brain.email, self._config.brain.password)
+        if session is None:
+            raise RuntimeError("BRAIN 登录失败")
+        self._session_created_at = time.monotonic()
+        return session
+
+    def _session_expired_locked(self) -> bool:
+        ttl = self._config.brain.session_ttl_seconds
+        if ttl <= 0 or self._session_created_at is None:
+            return False
+        return time.monotonic() - self._session_created_at >= ttl
+
     def _get_session(self) -> requests.Session:
         if self._external_session is not None:
             return self._external_session
         with self._lock:
             if self._session is None:
-                if not self._config.brain.configured:
-                    raise RuntimeError("未提供 BRAIN 凭据，也未注入已登录会话")
-                self._session = auth.create_session(self._config.brain.email, self._config.brain.password)
-                if self._session is None:
-                    raise RuntimeError("BRAIN 登录失败")
+                self._session = self._create_session_locked()
+            elif self._session_expired_locked():
+                self._log("BRAIN 会话达到 TTL，主动重建登录会话")
+                self._session = self._create_session_locked()
             return self._session
 
     def _refresh(self) -> requests.Session | None:
@@ -74,13 +90,17 @@ class CorrelationService:
             return None
         with self._lock:
             self._session = auth.create_session(self._config.brain.email, self._config.brain.password)
+            if self._session is not None:
+                self._session_created_at = time.monotonic()
             return self._session
 
     def account(self) -> str:
         if self._account is None:
             with self._lock:
                 if self._account is None:
-                    self._account = auth.account_id(self._get_session(), log=self._log)
+                    self._account = auth.account_id(
+                        self._get_session(), log=self._log, refresh_session=self._refresh
+                    )
         return self._account
 
     def close(self) -> None:
@@ -180,8 +200,9 @@ class CorrelationService:
                             self._get_session(), alpha_id, log=self._log, refresh_session=self._refresh
                         )
                         self._pnl_cache[alpha_id] = target
-            except auth.UpstreamRateLimited:
+            except auth.UpstreamRateLimited as exc:
                 self._circuit[alpha_id] = time.monotonic() + _CIRCUIT_TTL_SECONDS
+                self._log(f"[corr] alpha={alpha_id} 回源被限流，进入 {_CIRCUIT_TTL_SECONDS:.0f}s 熔断：{exc}")
                 raise
             fetch_ms = (time.perf_counter() - fetch_start) * 1000
 
@@ -232,7 +253,10 @@ class CorrelationService:
         account = self.account()
         session = self._get_session()
         alpha = auth.get_json(
-            session, f"{API}{ALPHA_DETAIL_PATH.format(alpha_id=alpha_id)}", log=self._log
+            session,
+            f"{API}{ALPHA_DETAIL_PATH.format(alpha_id=alpha_id)}",
+            log=self._log,
+            refresh_session=self._refresh,
         )
         if not isinstance(alpha, dict) or str(alpha.get("id") or "") != str(alpha_id):
             raise ValueError(f"无法读取已提交 Alpha {alpha_id} 的有效详情")

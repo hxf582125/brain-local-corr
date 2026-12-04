@@ -33,6 +33,9 @@ class DatabaseConfig:
 class BrainConfig:
     email: str
     password: str
+    # 长驻会话主动重建间隔（秒）；到期前主动重新登录，不依赖被动 401/429 触发。
+    # 0 或负数表示禁用主动 TTL，仅靠请求期刷新。
+    session_ttl_seconds: int = 1800
 
     @property
     def configured(self) -> bool:
@@ -68,6 +71,7 @@ def load_config(env_file: str | None = None) -> AppConfig:
     brain = BrainConfig(
         email=_env("BRAIN_EMAIL"),
         password=_env("BRAIN_PASSWORD"),
+        session_ttl_seconds=int(_env("BRAIN_SESSION_TTL_SECONDS", "1800") or "1800"),
     )
     return AppConfig(
         db=db,

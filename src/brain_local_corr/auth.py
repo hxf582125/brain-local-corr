@@ -63,9 +63,19 @@ _REQUEST_TIMEOUT = 30.0
 _RETRY_CAP_SECONDS = 30.0
 
 
+# 平台限流余量响应头存在多种命名（匿名桶 / 账号桶、是否带 X- 前缀），逐一尝试。
+_QUOTA_HEADER_NAMES = (
+    "Remaining-Hour",
+    "X-RateLimit-Remaining-Hour",
+    "RateLimit-Remaining-Hour",
+    "RateLimit-Remaining",
+    "X-RateLimit-Remaining",
+)
+
+
 def _remaining_quota(headers) -> int | None:
     """读取小时配额余量；响应头缺失或不可解析时返回 None。"""
-    for name in ("RateLimit-Remaining", "X-RateLimit-Remaining-Hour"):
+    for name in _QUOTA_HEADER_NAMES:
         value = headers.get(name)
         if value is not None:
             try:
@@ -75,12 +85,52 @@ def _remaining_quota(headers) -> int | None:
     return None
 
 
+def _body_excerpt(response, limit: int = 200) -> str:
+    """安全截取响应体纯文本摘要，用于日志与异常 message 保真。"""
+    try:
+        text = response.text or ""
+    except Exception:  # noqa: BLE001 - 摘要取不到不影响主流程
+        return ""
+    text = " ".join(text.split())
+    return text[:limit]
+
+
+def _is_session_dead_rate_limit(response, remaining: int | None) -> bool:
+    """判定 429 是否为会话失效掉进匿名桶：配额已尽，或响应体明确是限流文本。
+
+    有效账号有独立配额；token 失效后请求归入匿名共享桶，平台同样返 429，
+    但此时普通退避无效，应先重建会话再重试。
+    """
+    if response.status_code != 429:
+        return False
+    if remaining is not None:
+        # 余量头可读：配额耗尽才判会话失效；仍有余量的是账号桶普通限流，不重建。
+        return remaining <= 0
+    return "rate limit" in _body_excerpt(response).lower()
+
+
 def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
     active_session = session
     last_attempt = _MAX_RETRIES - 1
     refresh_attempt = 0
     rate_limited = False
     reason = "请求未发出"
+
+    def _do_refresh() -> requests.Session | None:
+        nonlocal active_session, reason
+        if refresh_session is None:
+            return None
+        try:
+            new_session = refresh_session()
+        except Exception as exc:  # noqa: BLE001 - 刷新失败落到退避/快速失败
+            reason += f"，session 刷新失败: {exc}"
+            return None
+        if new_session is None:
+            reason += "，session 刷新未返回有效会话"
+            return None
+        active_session = new_session
+        return new_session
+
     for attempt in range(_MAX_RETRIES):
         wait = min(2 ** attempt, _RETRY_CAP_SECONDS)
         try:
@@ -89,6 +139,9 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
             reason = type(exc).__name__
         else:
             reason = f"HTTP {response.status_code}"
+            excerpt = _body_excerpt(response)
+            if excerpt:
+                reason += f"，body: {excerpt}"
             if response.status_code == 200:
                 try:
                     return response.json()
@@ -97,27 +150,36 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
                     reason += "，响应为空或不是有效 JSON"
             elif response.status_code == 401 and refresh_session is not None:
                 # 401 刷新独立计数，最多刷新 3 次，不随普通重试次数放大。
-                if refresh_attempt >= 3:
-                    response.raise_for_status()
-                try:
-                    active_session = refresh_session()
-                    if active_session is None:
-                        raise RuntimeError("session 刷新未返回有效会话")
-                except Exception as exc:
-                    reason += f"，session 刷新失败: {exc}"
-                else:
+                if refresh_attempt < 3 and _do_refresh() is not None:
                     refresh_attempt += 1
                     if log is not None:
                         log(f"{url} 返回 HTTP 401，刷新 BRAIN session 后重试 ({refresh_attempt}/3)")
                     continue
+                response.raise_for_status()
             elif response.status_code not in (202, 204, 408, 429, 500, 502, 503, 504):
                 response.raise_for_status()
+
             if response.status_code == 429:
                 rate_limited = True
-                # 小时配额已尽：继续重试只会白白烧额度，直接快速失败交由上层退避。
                 remaining = _remaining_quota(response.headers)
+                if remaining is not None:
+                    reason += f"，remaining={remaining}"
+                # 会话失效类限流（token 过期掉进匿名共享桶）：普通退避无效，
+                # 先重建会话再重试，与 401 走同一条刷新路径。
+                if (
+                    refresh_session is not None
+                    and refresh_attempt < 3
+                    and _is_session_dead_rate_limit(response, remaining)
+                    and _do_refresh() is not None
+                ):
+                    refresh_attempt += 1
+                    if log is not None:
+                        log(f"{url} 返回 HTTP 429（疑似会话失效），刷新 BRAIN session 后重试 ({refresh_attempt}/3)")
+                    continue
+                # 小时配额已尽：继续重试只会白白烧额度，直接快速失败交由上层退避。
                 if remaining is not None and remaining <= 0:
                     break
+
             try:
                 retry_after = float(response.headers.get("Retry-After", "0"))
             except ValueError:
@@ -134,8 +196,10 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
     raise UpstreamUnavailable(message)
 
 
-def account_id(session, *, log=None) -> str:
-    result = get_json(session, f"{API}{CONSULTANT_SUMMARY_PATH}", log=log)
+def account_id(session, *, log=None, refresh_session=None) -> str:
+    result = get_json(
+        session, f"{API}{CONSULTANT_SUMMARY_PATH}", log=log, refresh_session=refresh_session
+    )
     account = str((result.get("leaderboard") or {}).get("user") or "").strip()
     if not account:
         raise ValueError("无法识别当前 BRAIN 账号")
