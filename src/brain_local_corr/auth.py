@@ -61,6 +61,13 @@ _REQUEST_TIMEOUT = 30.0
 # 429/5xx 等待封顶：平台 Retry-After 可能给出几千秒，同步请求不能照睡，
 # 超过封顶就按不可用快速失败，交由上层降级，避免挂到客户端读超时。
 _RETRY_CAP_SECONDS = 30.0
+# 数据准备期（HTTP 200 + 空 body）单独退避：BRAIN 对新 alpha 的 PnL 是首次访问时
+# 现算的，准备期常见 10–60s；原先按普通重试 1/2/4s 等待，7s 就放弃，导致新候选
+# 全判「无样本」（2026-12-13 r701–710 实测）。此路径不占普通重试次数，总等待
+# 封顶 60s（5/10/15/15/15），给客户端 90s 预算留出 calc 余量。
+_PREPARE_MAX_RETRIES = 5
+_PREPARE_WAIT_SECONDS = 5.0
+_PREPARE_WAIT_CAP = 15.0
 
 
 # 平台限流余量响应头存在多种命名（匿名桶 / 账号桶、是否带 X- 前缀），逐一尝试。
@@ -131,7 +138,9 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
         active_session = new_session
         return new_session
 
-    for attempt in range(_MAX_RETRIES):
+    attempt = 0
+    prepare_retries = 0
+    while attempt < _MAX_RETRIES:
         wait = min(2 ** attempt, _RETRY_CAP_SECONDS)
         try:
             response = active_session.get(url, timeout=_REQUEST_TIMEOUT, **kwargs)
@@ -148,12 +157,35 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
                 except ValueError:
                     # BRAIN 可能在数据准备期间返回 HTTP 200 和空响应体。
                     reason += "，响应为空或不是有效 JSON"
+                    # 数据准备期单独退避：不占普通重试次数，给新 alpha 的 PnL 首算留时间。
+                    if prepare_retries < _PREPARE_MAX_RETRIES:
+                        prepare_retries += 1
+                        try:
+                            retry_after = float(response.headers.get("Retry-After", "0"))
+                        except ValueError:
+                            retry_after = 0
+                        if math.isfinite(retry_after) and retry_after > 0:
+                            # 平台对 200+空 body 常回 Retry-After: 1，对 PnL 首算远远不够；
+                            # 取「平台值」与「准备期阶梯」的较大者，封顶 _RETRY_CAP_SECONDS。
+                            prepare_wait = min(max(retry_after,
+                                                   _PREPARE_WAIT_SECONDS * prepare_retries),
+                                               _RETRY_CAP_SECONDS)
+                        else:
+                            prepare_wait = min(_PREPARE_WAIT_SECONDS * prepare_retries,
+                                               _PREPARE_WAIT_CAP)
+                        if log is not None:
+                            log(f"{url} 数据准备中（HTTP 200 空 body），"
+                                f"{prepare_wait:g} 秒后重试 "
+                                f"({prepare_retries}/{_PREPARE_MAX_RETRIES})")
+                        time.sleep(prepare_wait)
+                        continue
             elif response.status_code == 401 and refresh_session is not None:
                 # 401 刷新独立计数，最多刷新 3 次，不随普通重试次数放大。
                 if refresh_attempt < 3 and _do_refresh() is not None:
                     refresh_attempt += 1
                     if log is not None:
                         log(f"{url} 返回 HTTP 401，刷新 BRAIN session 后重试 ({refresh_attempt}/3)")
+                    attempt += 1
                     continue
                 response.raise_for_status()
             elif response.status_code not in (202, 204, 408, 429, 500, 502, 503, 504):
@@ -175,6 +207,7 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
                     refresh_attempt += 1
                     if log is not None:
                         log(f"{url} 返回 HTTP 429（疑似会话失效），刷新 BRAIN session 后重试 ({refresh_attempt}/3)")
+                    attempt += 1
                     continue
                 # 小时配额已尽：继续重试只会白白烧额度，直接快速失败交由上层退避。
                 if remaining is not None and remaining <= 0:
@@ -190,6 +223,7 @@ def get_json(session, url, *, log=None, refresh_session=None, **kwargs):
             if log is not None:
                 log(f"{url} 返回 {reason}，{wait:g} 秒后重试 ({attempt + 1}/{last_attempt})")
             time.sleep(wait)
+        attempt += 1
     message = f"{url} 重试后仍不可用：{reason}"
     if rate_limited:
         raise UpstreamRateLimited(message)

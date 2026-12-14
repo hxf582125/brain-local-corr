@@ -27,7 +27,8 @@ class AuthTests(unittest.TestCase):
 
         self.assertEqual(result, pnl([1, 2]))
         self.assertEqual(session.get.call_count, 2)
-        sleep.assert_called_once_with(3.5)
+        # 200+空 body 是「数据准备中」：Retry-After 只作下界，实际等待取准备期阶梯（≥5s）。
+        sleep.assert_called_once_with(5.0)
         self.assertIn("HTTP 200", log.call_args.args[0])
         self.assertIn("/alphas/alpha/recordsets/pnl", log.call_args.args[0])
 
