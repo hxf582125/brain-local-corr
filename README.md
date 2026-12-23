@@ -56,7 +56,7 @@ finally:
 
 | 方法 | 签名 | 说明 |
 | --- | --- | --- |
-| `calculate` | `calculate(alpha_id: str, region: str) -> dict` | 计算本地相关性，返回 `{"pool", "self", "prod_lower_bound"}`，含义同 `/correlation/calculate` |
+| `calculate` | `calculate(alpha_id, region, pnl=None, *, include_local_pc=True)` | 计算本地相关性，返回 `{"pool", "self", "prod_lower_bound"}`，含义同 `/correlation/calculate` |
 | `status` | `status() -> dict` | 返回账号与各 region 内存池状态，结构同 `/correlation/status` |
 | `save_pc` | `save_pc(alpha_id: str, region: str, value: float) -> None` | 回写平台实测 PC；需先调用过 `calculate` |
 | `cache_submitted` | `cache_submitted(alpha_id: str, prod_corr: float | None = None) -> dict` | 提交成功后回写 Alpha/PnL 缓存，返回 `{"ok", "alpha_id", "region", "cached", "mirror_warning"}` |
@@ -118,7 +118,7 @@ curl http://localhost:8900/health
 | `account` | string \| null | 当前 BRAIN 账号 ID；尚未发起登录时为 `null` |
 | `pools` | object | 按 region 分组的池状态，键为大写地区码 |
 | `pools.<REGION>.alpha_count` | int | 池内个人 Alpha 数量 |
-| `pools.<REGION>.reference_count` | int | 池内 PC 参考条目数量（个人镜像 + 全局共享 + 本地缓存个人 PC） |
+| `pools.<REGION>.reference_count` | int | 基础池 PC 参考数，不含按目标曲线筛选的本地补充参考 |
 | `pools.<REGION>.source` | string | 池来源：`prodmemo_mysql`（ProdMemo 镜像优先）或 `local_correlation_cache`（回退本地整池） |
 
 **示例**：
@@ -140,7 +140,13 @@ curl http://localhost:8900/correlation/status
 
 ### POST `/correlation/calculate`
 
-计算目标 Alpha 与参考池的本地相关性。目标 PnL 来源依次为：调用方传入值 → 进程内短期缓存 → 本地缓存池 → 实时回源 BRAIN；4 年时间窗，Pool / Self 分组，下界按已知平台 PC 参考推算。回源并发受限，撞 429 会进入短 TTL 熔断，冷却期内重复预检直接返回限流错误。
+目标 PnL 优先使用调用方传入值，再依次尝试数据库、进程缓存和 BRAIN 实时查询。服务使用最近 4 年的曲线，按插件规则分别计算 Pool、Self 和 Prod Corr 下界。下界只用于本地预筛。服务会忽略标有 `downsampled: true` 的抽样曲线。核对插件时请省略 `pnl` 或传入同一条完整日频曲线。
+
+默认启用 `include_local_pc`。服务保留插件镜像的 PC 参考和交易日，再用当前账号、同地区的本地实测 PC 补充下界。只取有效下界的最大值。补充曲线不改变原参考的日期对齐，也不影响 Pool 和 Self。与插件核对时可传 `include_local_pc=false`，镜像完全为空时仍沿用原本地清单兜底。
+
+补充参考会跳过目标自身、镜像已有 PC 的 ID、同 ID 与镜像 PnL 不匹配的记录、带抽样标记的曲线，以及本地 PC 记录里多个 ID 共用的相同曲线。补充曲线在最近四年的有效交易日须与目标一致。这些检查无法证明历史 PC 全部正确，最终判定仍以平台为准。
+
+每次计算先检查该地区的 MySQL 镜像版本。同步完成后，下一次计算会自动重载有变化的池。`status` 显示最近一次加载的状态。回源并发受限，遇到 429 后，冷却期内重复预检直接返回限流错误。
 
 会话口径：自建长驻会话按 TTL（默认 1800 秒，`BRAIN_SESSION_TTL_SECONDS` 覆盖，0 禁用）在到期前主动重建，不依赖被动 401 触发；收到 401，或收到配额已尽 / 限流文本的 429（失效 token 掉进匿名共享桶）时，先重建会话再重试，刷新独立计数最多 3 次；账号桶仍有余量的普通 429 只退避，不重建。注入的外部会话生命周期归调用方，服务端不按 TTL 管理。
 
@@ -151,6 +157,7 @@ curl http://localhost:8900/correlation/status
 | `alpha_id` | string | 是 | 目标 Alpha ID，非空 |
 | `region` | string | 是 | 地区码（如 `USA`），非空，内部转大写 |
 | `pnl` | object \| null | 否 | 调用方已从平台取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时直接用于计算，不再回源，避免重复消耗账号配额 |
+| `include_local_pc` | bool | 否 | 默认 `true`，传 `false` 关闭本地 PC 补充 |
 
 **`pnl` 字段约定（可选，用于复用已取回的序列）**
 
@@ -200,9 +207,9 @@ curl -X POST http://localhost:8900/correlation/calculate \
 
 ### POST `/correlation/references/save`
 
-把平台实测的 PC（prod correlation）回写到 `local_correlation_cache`，并追加进当前内存参考池，供后续下界计算复用。
+把平台实测 PC 写回 `local_correlation_cache`。下次计算其他目标时，符合条件的曲线会参与下界计算。回写不会修改插件镜像。
 
-> 前置条件：必须先对该 Alpha 调用过 `/correlation/calculate`，服务内存中保留了目标 PnL；否则返回 400「尚无目标 Alpha 的 PnL，无法回写 PC」。
+> 请先在同一进程对相同地区和 Alpha 调用 `/correlation/calculate`。服务保留最近 256 个计算成功的目标用于回写，找不到匹配曲线时返回 400。
 
 **请求体**：
 
@@ -310,7 +317,7 @@ curl -X POST http://localhost:8900/correlation/sync \
 {"ok": true, "synced": 137, "refresh": false}
 ```
 
-**可能错误**：409（缓存不完整）、502（上游 BRAIN 不可用；部分 PnL 失败时汇总失败 ID 返回错误）。同步成功后服务会清空内存池，下次计算按新库数据重新加载。
+**可能错误**：409（缓存不完整）、502（上游 BRAIN 不可用；部分 PnL 失败时汇总失败 ID 返回错误）。同步确有变更时清空内存池。未发生变更时保留缓存。
 
 ## MCP 接口（agent 工具）
 
@@ -413,13 +420,14 @@ url = "http://localhost:8901/mcp"
 
 ### 工具参数与返回
 
-**`calculate_correlation(alpha_id, region, pnl=None)`**
+**`calculate_correlation(alpha_id, region, pnl=None, include_local_pc=True)`**
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `alpha_id` | string | 是 | 目标 Alpha ID，非空 |
 | `region` | string | 是 | 地区码（如 `USA`），非空，内部转大写 |
 | `pnl` | object \| null | 否 | 调用方已取回的 PnL（`{"records": [[date, value], ...]}`）；传入且序列有效时不再回源。字段格式、有效判定与作用域同 [`/correlation/calculate` 的 `pnl` 约定](#post-correlationcalculate) |
+| `include_local_pc` | bool | 否 | 默认 `true`，传 `false` 可对照插件镜像的 PC 下界 |
 
 返回 `{"pool", "self", "prod_lower_bound"}`：各项为 `[-1, 1]` 的相关性（保留 4 位小数），无有效样本时为 `null`。字段含义同 `/correlation/calculate`。
 
@@ -435,7 +443,7 @@ url = "http://localhost:8901/mcp"
 | `region` | string | 是 | 地区码，非空 |
 | `value` | float | 是 | 平台实测 PC，取值 `[-1, 1]` |
 
-前置条件：必须先调用过 `calculate_correlation`，进程内存中保留了目标 PnL。返回 `{"ok", "alpha_id", "region", "value"}`。
+同一进程最近计算的 256 个目标中必须有该地区、该 ID 的 PnL。返回 `{"ok", "alpha_id", "region", "value"}`。
 
 **`cache_submitted_alpha(alpha_id, prod_corr=None)`**
 
@@ -565,10 +573,10 @@ docker compose -f deploy/docker-compose.yml down             # 停止
 ## 边界
 
 - 数据源只有 MySQL：`local_correlation_cache`、`prodmemo_mysql_cache`；
-- 参考池由两路合并：`prodmemo_mysql_cache`（个人镜像 + 全局共享参考）**加上** `local_correlation_cache` 里已知的个人平台 PC——提交链路把平台实测 PC 回写到后者，只读前者会让参考池变小、下界被系统性低估；
+- 采用 `prodmemo_mysql_cache` 的个人及共享镜像。只按当前账号、当前地区的已提交 Alpha 计算 Pool 和 Self。共享参考只参与 PC 下界。缺少已提交个人镜像时才补入本地已提交候选。下界默认另用本地 PC 补充。镜像完全为空时使用本地清单。
 - 不读、不写 `alpha_results` 等业务表；不引入本地快照 / pickle / pkl 文件；
 - 单账号；本期不鉴权，仅分发代码/镜像，不暴露本机服务入口；
-- 服务在内存里按 region 缓存池：`/correlation/sync` 成功后会自动清空内存池、下次计算按新库重载；但 `/correlation/alpha/cache`、`/correlation/references/save` 的写库结果不会刷新其他已加载 region 的内存池，库被外部脚本改动或多副本部署时，需重启容器使各实例重新加载；
+- 每个地区分别检查镜像行数、最大 ID、来源哈希和 PC。桥接更新 `source_hash` 时，即使条数没变也能触发重新加载。没有哈希的旧记录按内容检查。本地补充参考独立检查更新时间、清单和 PC，刷新时无需重载共享镜像。同步确有变更时清空内存池，空跑保留缓存。
 - HTTP 与 MCP 两套接口共用同一内核与两张缓存表，行为口径一致；不同进程之间不共享内存池，各自从 MySQL 缓存加载；
 - 历史缺失 PC 由独立脚本 `scripts/sync_history_pc.py` 回填，不在服务调用链路内；
 - 会话：服务端自登录会话受 TTL 管理并在 401 / 会话失效类 429 时自动重建；上游原始状态码、限流余量与响应体摘要会写入日志与异常 message，避免只留下一个笼统的 502。

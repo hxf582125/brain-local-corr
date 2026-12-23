@@ -2,7 +2,7 @@
 
 import unittest
 
-from brain_local_corr.algorithm import calculate
+from brain_local_corr.algorithm import calculate, _compact_series
 
 
 def pnl(values):
@@ -28,6 +28,22 @@ class AlgorithmTests(unittest.TestCase):
         reference = ({"settings": {"region": "USA"}}, pnl([0, 2, 6, 12]), 0.75)
         result = calculate(pnl([0, 1, 3, 6]), "target", "USA", {}, {}, [reference])
         self.assertEqual(result["prod_lower_bound"], 0.75)
+
+    def test_incomplete_or_conflicting_local_references_cannot_change_mirror(self):
+        target = pnl([0, 1, 3, 6, 10])
+        peer = {"id": "p", "settings": {"region": "USA"}}
+        refs = [(peer, pnl([0, 4, 5, 6, 9]), 0.7)]
+        pnls = {"conflict": pnl([0, 5, 4, 9, 10])}
+        base = calculate(target, "a", "USA", {}, pnls, refs)
+        extra = {
+            "a": (_compact_series(target), 1.0),
+            "p": (_compact_series(target), 1.0),
+            "conflict": (_compact_series(target), 1.0),
+            "short": (_compact_series(pnl([0, 1, 3])), 1.0),
+            "invalid": (_compact_series(target), float("nan")),
+            "new_day": (_compact_series({"records": target["records"] + [["2021-12-30", 0]]}), 1.0),
+        }
+        self.assertEqual(calculate(target, "a", "USA", {}, pnls, refs, local_pc=extra), base)
 
     def test_shared_prod_dates_do_not_change_personal_self_correlation(self):
         target = {"records": [["2022-01-01", 0], ["2022-01-03", 1], ["2022-01-04", 3], ["2022-01-05", 8]]}

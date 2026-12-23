@@ -14,15 +14,23 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any
 
+from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 
 from . import auth
 from .config import AppConfig, load_config
+from .logging_setup import configure as configure_logging
 from .service import CorrelationService
 
+_logger = logging.getLogger(__name__)
+
 _SERVER_NAME = "brain-local-corr"
+# 请求日志里值得一眼看到的入参字段（其余字段省略，避免把整份 PnL 打进日志）。
+_LOG_PARAM_KEYS = ("alpha_id", "region", "value", "prod_corr", "refresh")
 _INSTRUCTIONS = (
     "WorldQuant BRAIN 本地相关性检查服务。基于本地 MySQL 缓存计算 Alpha 的 "
     "Pool / Self 相关性与平台 PC 参考下界；只读写本能力依赖的两张缓存表，"
@@ -50,13 +58,52 @@ def _map_exc(exc: Exception) -> dict[str, Any]:
     return _error("UPSTREAM_BRAIN", text)
 
 
+def _summarize_params(method: str, params: Any) -> str:
+    """把一次请求的关键入参拼成单行摘要，避免把整份 PnL 打进日志。"""
+    if not isinstance(params, dict):
+        return ""
+    if method == "tools/call":
+        tool = params.get("name")
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        parts = [f"tool={tool}"]
+        for key in _LOG_PARAM_KEYS:
+            if key in args and args[key] is not None:
+                parts.append(f"{key}={args[key]}")
+        # PnL 只标注是否随请求传入，不打印内容。
+        if "pnl" in args:
+            parts.append(f"pnl={'inline' if args['pnl'] is not None else 'none'}")
+        return " ".join(parts)
+    return ""
+
+
+async def _request_logging_middleware(
+    ctx: ServerRequestContext, call_next
+):
+    """在请求进入 handler 前记录方法、工具名与关键入参，并带上耗时。"""
+    started = time.perf_counter()
+    summary = _summarize_params(ctx.method, ctx.params)
+    try:
+        result = await call_next(ctx)
+    except Exception as exc:  # noqa: BLE001 - 记录后原样抛给上层错误处理
+        elapsed = (time.perf_counter() - started) * 1000
+        _logger.warning("[mcp] %s %s failed=%.0fms error=%s", ctx.method, summary, elapsed, exc)
+        raise
+    elapsed = (time.perf_counter() - started) * 1000
+    _logger.info("[mcp] %s %s total=%.0fms", ctx.method, summary, elapsed)
+    return result
+
+
 def build_server(service: CorrelationService) -> MCPServer:
     """基于已构造的内核服务构建 MCP server，注册全部工具。"""
-    server = MCPServer(_SERVER_NAME, instructions=_INSTRUCTIONS)
+    server = MCPServer(
+        _SERVER_NAME,
+        instructions=_INSTRUCTIONS,
+        middleware=[_request_logging_middleware],
+    )
 
     @server.tool()
     def calculate_correlation(
-        alpha_id: str, region: str, pnl: dict | None = None
+        alpha_id: str, region: str, pnl: dict | None = None, include_local_pc: bool = True
     ) -> dict[str, Any]:
         """计算目标 Alpha 的本地相关性。
 
@@ -67,7 +114,9 @@ def build_server(service: CorrelationService) -> MCPServer:
             alpha_id: 目标 Alpha ID，非空。
             region: 地区码（如 USA、EUR、CHN），非空，内部转大写。
             pnl: 调用方已从平台取回的 PnL（``{"records": [[date, value], ...]}``），
-                传入且序列有效时不再回源，避免重复消耗账号配额；可不传。
+                可省略。传入有效的完整日频序列时不回源，标为 downsampled 的抽样序列会被忽略。
+            include_local_pc: 默认使用本地实测 PC 补充下界。与插件镜像对照时传 false。
+                不影响 Pool 和 Self。
 
         Returns:
             ``{"pool", "self", "prod_lower_bound"}``：各项为 [-1, 1] 的相关性
@@ -75,7 +124,7 @@ def build_server(service: CorrelationService) -> MCPServer:
             ``{"error": {"code", "message"}}``。
         """
         try:
-            return service.calculate(alpha_id, region, pnl)
+            return service.calculate(alpha_id, region, pnl, include_local_pc=include_local_pc)
         except Exception as exc:  # noqa: BLE001 - 边界统一转错误 dict
             return _map_exc(exc)
 
@@ -97,10 +146,10 @@ def build_server(service: CorrelationService) -> MCPServer:
 
     @server.tool()
     def save_reference_pc(alpha_id: str, region: str, value: float) -> dict[str, Any]:
-        """回写平台实测 PC（prod correlation）到本地缓存，并追加进当前内存参考池。
+        """回写平台实测 PC 到本地缓存，后续可用作其他 Alpha 的下界参考。
 
-        前置条件：必须先对该 Alpha 调用过 ``calculate_correlation``，服务内存中
-        保留了目标 PnL；否则返回 BAD_REQUEST。
+        先在同一进程对相同地区和 Alpha 调用 ``calculate_correlation``。
+        仅保留最近 256 个目标用于回写，找不到匹配 PnL 时返回 BAD_REQUEST。
 
         Args:
             alpha_id: 目标 Alpha ID，非空。
@@ -178,6 +227,7 @@ def run_mcp(
             ``streamable_http_path``）。
     """
     config = config or load_config()
+    configure_logging(config.log_level)
     service = CorrelationService(config)
     try:
         server = build_server(service)

@@ -20,6 +20,7 @@ class CalculateRequest(BaseModel):
     # 调用方已从平台取回的 PnL（{"records": [[date, value], ...]}）；
     # 传入且序列有效时直接用于计算，不再回源，避免重复消耗账号配额。
     pnl: dict | None = Field(default=None)
+    include_local_pc: bool = True
 
 
 class SaveReferenceRequest(BaseModel):
@@ -77,7 +78,7 @@ def create_app(config: AppConfig | None = None, service: CorrelationService | No
     @app.post("/correlation/calculate")
     def calculate(request: CalculateRequest) -> dict:
         try:
-            return service.calculate(request.alpha_id, request.region, request.pnl)
+            return service.calculate(request.alpha_id, request.region, request.pnl, include_local_pc=request.include_local_pc)
         except Exception as exc:
             raise _map_exc(exc)
 

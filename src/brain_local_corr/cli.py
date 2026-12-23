@@ -7,6 +7,7 @@ import os
 import sys
 
 from .config import load_config
+from .logging_setup import configure as configure_logging
 from .service import CorrelationService
 
 
@@ -59,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     command = args.command or "serve"
     config = load_config()
+    configure_logging(config.log_level)
 
     if command == "sync":
         service = CorrelationService(config)

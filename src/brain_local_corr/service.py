@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import threading
 import time
+from collections import OrderedDict
 
 import requests
 
@@ -17,6 +20,8 @@ from .algorithm import calculate, _series
 from .config import AppConfig
 from .constants import ALPHA_DETAIL_PATH, API
 from .repository import Repository
+
+_logger = logging.getLogger(__name__)
 
 # 回源并发：限制同时在途的上游 PnL 请求数，避免多槽并发把账号小时配额打满。
 _SOURCE_MAX_CONCURRENT = 1
@@ -36,22 +41,29 @@ class CorrelationService:
         self._repo = Repository(config.db)
         self._external_session = session
         self._refresh_session = refresh_session
-        self._log = log or (lambda message: print(message, flush=True))
+        self._log = log or _logger.info
         self._session: requests.Session | None = None
         # 自建会话的创建时刻（monotonic）；用于到期前主动重建，注入的外部会话不管生命周期。
         self._session_created_at: float | None = None
         self._account: str | None = None
         # region -> (alphas, pnls, references, source)
         self._pools: dict[str, tuple[dict, dict, list, str]] = {}
-        self._last_target: dict | None = None
+        # 按加载前的数据库版本标记池，只有依赖本地兜底数据的池才记录本地版本。
+        self._pool_revisions: dict[str, tuple] = {}
+        # 个人 PC 的变化只刷新补充曲线，不重新加载数万条共享参考。
+        self._pc_lock = threading.Lock()
+        self._pc_revision = None
+        self._pc_by_region: dict[str, dict] = {}
+        # 仅保存成功计算过的目标供回写。限制引用数，避免长期保留调用方传入的大曲线。
+        self._targets: OrderedDict[tuple[str, str], dict] = OrderedDict()
         # 保护上面几份共享可变状态；临界区只做内存读写，池加载/计算/IO 在锁外。
         self._lock = threading.RLock()
-        # 每个 region 一把加载锁：同 region 冷加载单飞，避免并发重复跑大查询占满连接池。
+        # 同一地区只允许一个线程加载，避免大查询占满连接池。
         self._pool_locks: dict[str, threading.Lock] = {}
         # 回源并发闸门：同一时刻只允许一个上游 PnL 请求在途。
         self._source_semaphore = threading.Semaphore(_SOURCE_MAX_CONCURRENT)
         # 进程内短期缓存本次已取到的 PnL（不落库），一批内重复预检直接命中。
-        self._pnl_cache: dict[str, dict] = {}
+        self._pnl_cache: dict[tuple[str, str], dict] = {}
         # alpha_id -> 限流熔断截止时间（monotonic 秒），期间不再回源。
         self._circuit: dict[str, float] = {}
 
@@ -108,33 +120,51 @@ class CorrelationService:
 
     # ---- 池加载 ----
 
+    def _local_pc(self, region: str) -> dict:
+        account = self.account()
+        with self._pc_lock:
+            revision = self._repo.local_cache_revision(account)
+            if revision is None:
+                return {}
+            if revision != self._pc_revision:
+                self._pc_by_region = self._repo.load_local_pc_references(account)
+                self._pc_revision = revision
+            return self._pc_by_region.get(region, {})
+
     def _ensure_pool(self, region: str) -> tuple[dict, dict, list]:
         region = region.upper()
+        account = self.account()
         with self._lock:
-            if region in self._pools:
-                alphas, pnls, references, _source = self._pools[region]
-                return alphas, pnls, references
             region_lock = self._pool_locks.setdefault(region, threading.Lock())
 
-        # 同 region 单飞：只有首个进入的线程查库加载，其余排队后直接复用内存池。
+        # 同地区串行检查和加载，不在全局锁内执行数据库查询。
         with region_lock:
             with self._lock:
-                if region in self._pools:
-                    alphas, pnls, references, _source = self._pools[region]
-                    return alphas, pnls, references
+                cached = self._pools.get(region)
+                previous = self._pool_revisions.get(region)
+            revision = (self._repo.prodmemo_cache_revision(account, region),)
+            if cached and previous and previous[:1] == revision:
+                if len(previous) == 1 or previous[1] == self._repo.local_cache_revision(account):
+                    return cached[:3]
 
-            account = self.account()
             alphas, pnls, references, personal_count, shared_count = self._repo.load_prodmemo_mysql(account, region)
+            if not alphas:
+                revision += (self._repo.local_cache_revision(account),)
+
             if pnls or references:
-                # 平台实测 PC 的回写落在 local_correlation_cache，不在 ProdMemo 镜像里；
-                # 这一路同样参与下界计算，漏掉会让参考池变小、下界被系统性低估。
-                personal_refs = self._repo.load_personal_pc_references(account, region)
-                references = references + personal_refs
+                # 插件按每种指标的候选日期并集前向填充。混入额外曲线即使没有
+                # 成为最大值，也可能改变所有相关性。个人镜像缺失时才使用本地补充。
+                mirrored = len(alphas)
+                if not mirrored:
+                    local_alphas, local_pnls, _ = self._repo.load_local_personal(account, region)
+                    alphas.update(local_alphas)
+                    for key in local_alphas:
+                        pnls.setdefault(key, local_pnls[key])
                 pool = (alphas, pnls, references, "prodmemo_mysql")
                 self._log(
                     f"本地相关性使用 MySQL ProdMemo {region} 缓存: "
-                    f"个人 Alpha {len(alphas)} 条，个人/共享 PC参考 {personal_count}/{shared_count} 条，"
-                    f"补充本地缓存个人 PC参考 {len(personal_refs)} 条"
+                    f"已提交 Alpha {len(alphas)} 条（镜像 {mirrored}，本地补充 {len(alphas) - mirrored}），"
+                    f"PC 参考（共享 {shared_count}，个人镜像 {personal_count}）"
                 )
             else:
                 self._repo.ensure_schema()
@@ -142,16 +172,21 @@ class CorrelationService:
                 pool = (alphas, pnls, references, "local_correlation_cache")
                 self._log(f"本地相关性缓存: 已提交 Alpha {len(alphas)} 条，PC参考 {len(references)} 条")
 
+            # 加载期间若桥接又提交了一批数据，下次检查会发现差异，不能给旧池
+            # 贴上查询结束后的新版本号。
             with self._lock:
                 self._pools[region] = pool
-            alphas, pnls, references, _source = pool
+                self._pool_revisions[region] = revision
             return alphas, pnls, references
 
     # ---- 读：计算 ----
 
     @staticmethod
     def _valid_pnl(data) -> bool:
-        return isinstance(data, dict) and len(_series(data)) >= 2
+        if not isinstance(data, dict) or data.get("downsampled") is True:
+            # 平台 MCP 的展示用抽样曲线缺少大多数交易日，不能当作完整日频曲线。
+            return False
+        return len(_series(data)) >= 2
 
     def _check_circuit(self, alpha_id: str) -> None:
         until = self._circuit.get(alpha_id)
@@ -161,37 +196,38 @@ class CorrelationService:
             raise auth.UpstreamRateLimited(f"{alpha_id} 处于限流冷却期，稍后重试")
         self._circuit.pop(alpha_id, None)
 
-    def calculate(self, alpha_id: str, region: str, pnl: dict | None = None) -> dict:
-        region_norm = region.upper()
+    def calculate(self, alpha_id: str, region: str, pnl: dict | None = None, *, include_local_pc: bool = True) -> dict:
+        region_norm = region.strip().upper()
+        key = (region_norm, alpha_id)
         started = time.perf_counter()
 
-        pool_cached = region_norm in self._pools
+        with self._lock:
+            previous_pool = self._pools.get(region_norm)
         pool_start = time.perf_counter()
         alphas, pnls, references = self._ensure_pool(region_norm)
+        local_pc = self._local_pc(region_norm) if include_local_pc else {}
         pool_load_ms = (time.perf_counter() - pool_start) * 1000
+        pool_action = "load" if previous_pool is None else "hit" if previous_pool[0] is alphas else "reload"
+        del previous_pool
 
+        # 调用方显式传入优先。桥接同步的新 PnL 优先于此前回源的进程缓存。
         target = None
-        target_source = "local"
-        if self._valid_pnl(pnl):
-            target = pnl
-            target_source = "provided"
-        elif self._valid_pnl(self._pnl_cache.get(alpha_id)):
-            target = self._pnl_cache[alpha_id]
-            target_source = "memory"
-        else:
-            target = pnls.get(alpha_id)
-            if target is not None:
-                target_source = "local"
+        for source, candidate in (
+            ("provided", pnl), ("local", pnls.get(alpha_id)), ("memory", self._pnl_cache.get(key))
+        ):
+            if self._valid_pnl(candidate):
+                target, target_source = candidate, source
+                break
 
         fetch_ms = 0.0
-        if target is None or len(_series(target)) < 2:
+        if target is None:
             self._check_circuit(alpha_id)
             target_source = "upstream"
             fetch_start = time.perf_counter()
             try:
                 with self._source_semaphore:
                     # 排队期间可能已被其他线程回填内存缓存，拿到闸门后先复用。
-                    cached = self._pnl_cache.get(alpha_id)
+                    cached = self._pnl_cache.get(key)
                     if self._valid_pnl(cached):
                         target = cached
                         target_source = "memory"
@@ -199,25 +235,27 @@ class CorrelationService:
                         target = auth.fetch_pnl(
                             self._get_session(), alpha_id, log=self._log, refresh_session=self._refresh
                         )
-                        self._pnl_cache[alpha_id] = target
+                        self._pnl_cache[key] = target
             except auth.UpstreamRateLimited as exc:
                 self._circuit[alpha_id] = time.monotonic() + _CIRCUIT_TTL_SECONDS
                 self._log(f"[corr] alpha={alpha_id} 回源被限流，进入 {_CIRCUIT_TTL_SECONDS:.0f}s 熔断：{exc}")
                 raise
             fetch_ms = (time.perf_counter() - fetch_start) * 1000
 
-        with self._lock:
-            self._last_target = target
-
         calc_start = time.perf_counter()
-        result = calculate(target, alpha_id, region_norm, alphas, pnls, references)
+        result = calculate(target, alpha_id, region_norm, alphas, pnls, references, local_pc=local_pc)
+        with self._lock:
+            self._targets[key] = target
+            self._targets.move_to_end(key)
+            if len(self._targets) > 256:
+                self._targets.popitem(last=False)
         calc_ms = (time.perf_counter() - calc_start) * 1000
         total_ms = (time.perf_counter() - started) * 1000
 
         self._log(
             f"[corr] alpha={alpha_id} region={region_norm} "
-            f"peers={len(alphas)} refs={len(references)} "
-            f"pool={'hit' if pool_cached else 'load'} "
+            f"peers={len(alphas)} refs={len(references)} local_pc_candidates={len(local_pc)} "
+            f"pool={pool_action} "
             f"pool_load={pool_load_ms:.1f}ms target={target_source} "
             f"fetch={fetch_ms:.1f}ms calc={calc_ms:.1f}ms total={total_ms:.1f}ms"
         )
@@ -235,17 +273,23 @@ class CorrelationService:
     # ---- 写：回写已知平台 PC ----
 
     def save_pc(self, alpha_id: str, region: str, value: float) -> None:
+        region = region.strip().upper()
+        if not math.isfinite(value) or not -1 <= value <= 1:
+            raise ValueError("PC 必须是 [-1, 1] 内的有限数值")
         with self._lock:
-            target = self._last_target
-            if target is None:
-                raise ValueError("尚无目标 Alpha 的 PnL，无法回写 PC")
-            account = self.account()
-            alpha = {"id": alpha_id, "settings": {"region": region}}
-            # 追加到内存参考池必须在锁内；写库用锁内取到的 target 快照，避免串到其他目标。
-            for _alphas, _pnls, references, _source in list(self._pools.values()):
-                references.append((alpha, target, value))
+            target = self._targets.get((region, alpha_id))
+        if target is None:
+            raise ValueError(f"尚无目标 Alpha 的 PnL，无法回写 PC，请先计算 {region}/{alpha_id}")
+        account = self.account()
+        alpha = {"id": alpha_id, "settings": {"region": region}}
         self._repo.ensure_schema()
         self._repo.upsert_pc(account, alpha_id, alpha, target, value)
+        # 同秒同值纠正 PnL 也必须重读。补充曲线和镜像参考分别缓存。
+        with self._pc_lock:
+            self._pc_revision = None
+        with self._lock:
+            if len(self._pool_revisions.get(region, ())) == 2:
+                self._pool_revisions.pop(region, None)
 
     # ---- 写：提交成功后入缓存 ----
 
@@ -303,6 +347,8 @@ class CorrelationService:
                 mirror_warning = f"ProdMemo MySQL 个人镜像写入失败: {exc}"
                 self._log(f"[{alpha_id}] {mirror_warning}")
 
+        with self._lock:
+            self._pool_revisions.pop(region, None)
         self._log(f"[{alpha_id}] 已将提交成功的 Alpha 和 PnL 加入本地相关性缓存")
         return {"ok": True, "alpha_id": alpha_id, "region": region, "cached": True, "mirror_warning": mirror_warning}
 
@@ -314,17 +360,24 @@ class CorrelationService:
         self._repo.ensure_schema()
         self._log("分页读取已提交 Alpha")
         alphas = auth.submitted_alphas(session, cancel_event, log=self._log, refresh_session=self._refresh)
-        existing = self._repo.existing_pnl_ids(account)
-        self._log(
-            f"已提交 Alpha {len(alphas)} 条，需要获取 PnL "
-            f"{len(alphas) if refresh else len(set(alphas) - existing)} 条"
-        )
+
+        # 只读一次现有缓存状态：既用于判断哪些 PnL 缺失，也用于判断详情是否变化，
+        # 避免无变化时仍对全部 Alpha 逐条重写（634 行写放大）。
+        state = self._repo.existing_cache_state(account)
+        need_fetch = [
+            alpha_id
+            for alpha_id in alphas
+            if refresh or alpha_id not in state or not state[alpha_id][1]
+        ]
+        self._log(f"已提交 Alpha {len(alphas)} 条，需要获取 PnL {len(need_fetch)} 条")
+
         failed: list[str] = []
+        changed = 0
         for index, (alpha_id, alpha) in enumerate(alphas.items(), 1):
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("已取消")
             pnl = None
-            if refresh or alpha_id not in existing:
+            if alpha_id in need_fetch:
                 self._log(f"[{index}/{len(alphas)}] [{alpha_id}] 获取 PnL")
                 try:
                     pnl = auth.fetch_pnl(session, alpha_id, log=self._log, refresh_session=self._refresh)
@@ -334,15 +387,31 @@ class CorrelationService:
                     self._log(f"[{alpha_id}] PnL 同步失败，继续处理后续 Alpha：{exc}")
                     failed.append(alpha_id)
                     continue
+            # 详情未变且无需补 PnL 时跳过写库：这是空跑同步的主要开销来源。
+            previous = state.get(alpha_id)
+            if pnl is None and previous is not None and previous[0] == json.dumps(alpha):
+                if index % 100 == 0 or index == len(alphas):
+                    self._log(f"本地缓存同步进度: {index}/{len(alphas)}")
+                continue
             self._repo.upsert_sync_alpha(account, alpha_id, alpha, pnl)
+            changed += 1
             if index % 100 == 0 or index == len(alphas):
                 self._log(f"本地缓存同步进度: {index}/{len(alphas)}")
 
         # 仅在完整同步后发布清单，失败时保留原清单和已落库的数据供下次复用。
         if failed:
             raise RuntimeError(f"{len(failed)} 条 PnL 同步失败，未发布新清单：{', '.join(failed)}")
-        self._repo.replace_snapshot(account, list(alphas))
+
+        snapshot_ids = list(alphas)
+        snapshot_changed = set(self._repo.read_snapshot_ids(account)) != set(snapshot_ids)
+        if not changed and not snapshot_changed:
+            # 无任何变化：不重写清单、不清池，下一次计算继续命中内存池。
+            self._log(f"本地缓存已是最新，共 {len(alphas)} 条，跳过本次同步")
+            return {"ok": True, "synced": len(alphas), "refresh": refresh, "skipped": True}
+
+        self._repo.replace_snapshot(account, snapshot_ids)
         with self._lock:
             self._pools.clear()
-        self._log(f"本地缓存同步完成，共 {len(alphas)} 条")
-        return {"ok": True, "synced": len(alphas), "refresh": refresh}
+            self._pool_revisions.clear()
+        self._log(f"本地缓存同步完成，共 {len(alphas)} 条，更新 {changed} 条")
+        return {"ok": True, "synced": len(alphas), "refresh": refresh, "skipped": False}

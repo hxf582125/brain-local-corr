@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from brain_local_corr import auth
+from brain_local_corr.algorithm import _compact_series
 from brain_local_corr.config import AppConfig, BrainConfig, DatabaseConfig
 from brain_local_corr.service import CorrelationService
 
@@ -23,6 +24,7 @@ def make_service() -> CorrelationService:
     )
     service = CorrelationService(config, session=Mock())
     service._repo = Mock()
+    service._repo.load_local_pc_references.return_value = {}
     service._account = "account"
     return service
 
@@ -61,6 +63,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_sync_keeps_successful_downloads_without_publishing_incomplete_snapshot(self):
         service = make_service()
+        service._repo.existing_cache_state.return_value = {}
         alphas = {key: {"id": key} for key in ("unavailable", "ready")}
 
         with (
@@ -77,26 +80,202 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(service._repo.upsert_sync_alpha.call_args.args[1], "ready")
         service._repo.replace_snapshot.assert_not_called()
 
-    def test_pool_merges_personal_pc_references_from_local_cache(self):
-        """平台实测 PC 回写落在 local_correlation_cache，这一路必须并入参考池。
+    def test_sync_noop_skips_writes_and_keeps_pool(self):
+        """无新增/无 PnL 缺失且清单一致时，sync 应直接跳过写库与清池。"""
+        service = make_service()
+        alphas = {"a1": {"id": "a1", "settings": {"region": "CHN"}}}
+        service._repo.existing_cache_state.return_value = {
+            "a1": (json.dumps(alphas["a1"]), True)
+        }
+        service._repo.read_snapshot_ids.return_value = ["a1"]
+        # 预置一个内存池，验证不会被清空
+        service._pools["CHN"] = ({}, {}, [], "prodmemo_mysql")
 
-        漏掉会让参考池变小、下界被系统性低估，预筛精度下降。
-        """
+        with (
+            patch.object(auth, "account_id", return_value="account"),
+            patch.object(auth, "submitted_alphas", return_value=alphas),
+            patch.object(auth, "fetch_pnl") as fetch,
+        ):
+            result = service.sync(refresh=False)
+
+        self.assertTrue(result["skipped"])
+        fetch.assert_not_called()
+        service._repo.upsert_sync_alpha.assert_not_called()
+        service._repo.replace_snapshot.assert_not_called()
+        self.assertIn("CHN", service._pools)
+
+    def test_pool_merges_personal_pc_references_from_local_cache(self):
+        """本地 PC 独立计算，不加入镜像的日期并集。"""
         service = make_service()
         shared = ({"settings": {"region": "USA"}}, pnl([0, 2, 6, 12]), 0.8)
         personal = ({"id": "known", "settings": {"region": "USA"}}, pnl([0, 1, 3, 6]), 0.9)
         service._repo.load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 1)
-        service._repo.load_personal_pc_references.return_value = [personal]
+        service._repo.load_local_personal.return_value = (
+            {"known": personal[0]},
+            {"known": personal[1]},
+            [personal],
+        )
 
         alphas, pnls, references = service._ensure_pool("USA")
 
-        self.assertEqual(len(references), 2)
-        self.assertIn(personal, references)
-        self.assertIn(shared, references)
-        service._repo.load_personal_pc_references.assert_called_once_with("account", "USA")
+        self.assertEqual(references, [shared])
+        service._repo.load_local_pc_references.return_value = {
+            "USA": {"known": (_compact_series(personal[1]), 0.9)}
+        }
+        result = service.calculate("unseen", "USA", personal[1])
+        self.assertEqual(result["prod_lower_bound"], 0.9)
+        self.assertEqual(service.calculate("unseen", "USA", personal[1], include_local_pc=False)["prod_lower_bound"], 0.8)
+        # 本地个人 Alpha 也应补成 peer
+        self.assertIn("known", alphas)
+        self.assertIn("known", pnls)
+        service._repo.load_local_personal.assert_called_once_with("account", "USA")
 
-    def test_pool_skips_personal_references_when_prodmemo_pool_is_empty(self):
-        """ProdMemo 无数据时回退到 local_correlation_cache 整池，不再重复合并个人参考。"""
+    def test_pool_reloads_after_external_prodmemo_update(self):
+        """已缓存的地区在桥接新增 Power Pool 和原地改 PC 后都必须看到新值。"""
+        service = make_service()
+        repo = service._repo
+        target = pnl([0, 1, 3, 6])
+        old = {"id": "old", "settings": {"region": "CHN"}, "stage": "OS"}
+        new = {"id": "new", "settings": {"region": "CHN"}, "stage": "OS",
+               "classifications": [{"id": "POWER_POOL:POWER_POOL_ELIGIBLE"}]}
+        old_curve = pnl([0, 3, 5, 6])
+        revision = (1, 1, 10)
+        repo.prodmemo_cache_revision.return_value = revision
+        repo.load_prodmemo_mysql.return_value = ({"old": old}, {"old": old_curve}, [], 0, 0)
+        first = service.calculate("target", "chn", target)
+        self.assertEqual(first, {"pool": None, "self": -1.0, "prod_lower_bound": None})
+        self.assertEqual(service.calculate("target", "CHN", target), first)
+        self.assertEqual(repo.load_prodmemo_mysql.call_count, 1)
+
+        for checksum, pc in [(20, 0.75), (21, 0.65)]:
+            repo.prodmemo_cache_revision.return_value = (2, 2, checksum)
+            repo.load_prodmemo_mysql.return_value = (
+                {"old": old, "new": new}, {"old": old_curve, "new": target},
+                [(new, target, pc)], 1, 0,
+            )
+            self.assertEqual(service.calculate("target", "CHN", target),
+                             {"pool": 1.0, "self": 1.0, "prod_lower_bound": pc})
+        self.assertEqual(repo.load_prodmemo_mysql.call_count, 3)
+        repo.load_local_personal.assert_not_called()
+        repo.load_local_pc_references.assert_called_once_with('account')
+
+    def test_mirrored_calculation_is_isolated_from_local_writes(self):
+        # 本地另存的 PC 曲线不能混入插件参考，哪怕本地 PC 更高。
+        service = make_service()
+        target = pnl([0, 1, 3, 6])
+        peer = {"id": "peer", "settings": {"region": "CHN"}, "stage": "OS"}
+        service._repo.load_prodmemo_mysql.return_value = (
+            {"peer": peer}, {"peer": target}, [(peer, target, 0.69)], 1, 0
+        )
+        service._repo.load_local_pc_references.return_value = {
+            "CHN": {"peer": (_compact_series(target), 0.9), "target": (_compact_series(target), 0.91)}
+        }
+        self.assertEqual(service.calculate("target", "CHN", target)["prod_lower_bound"], 0.69)
+        service.save_pc("target", "chn", 0.91)
+        self.assertEqual(service.calculate("target", "CHN", target)["prod_lower_bound"], 0.69)
+        self.assertEqual(service.status()["pools"]["CHN"]["reference_count"], 1)
+        service._repo.load_prodmemo_mysql.assert_called_once()
+
+    def test_new_pc_tightens_only_the_bound_without_reloading_mirror(self):
+        service = make_service()
+        repo = service._repo
+        target = pnl([0, 1, 3, 6])
+        peer = {"id": "p", "settings": {"region": "CHN"}, "stage": "OS",
+                "classifications": ["POWER_POOL:POWER_POOL_ELIGIBLE"]}
+        repo.load_prodmemo_mysql.return_value = (
+            {"p": peer}, {"p": target}, [(peer, target, 0.51)], 1, 0
+        )
+        repo.local_cache_revision.return_value = 1
+        base = service.calculate("a", "CHN", target)
+        self.assertEqual(base, {"pool": 1.0, "self": 1.0, "prod_lower_bound": 0.51})
+        repo.load_local_pc_references.return_value = {
+            "CHN": {"saved": (_compact_series(pnl([0, 2, 6, 12])), 0.8)},
+            "USA": {"wrong": (_compact_series(target), 0.99)}
+        }
+        repo.local_cache_revision.return_value = 2
+        enhanced = service.calculate("a", "CHN", target)
+        self.assertEqual(enhanced, dict(base, prod_lower_bound=0.8))
+        self.assertEqual(service.calculate("a", "CHN", target, include_local_pc=False), base)
+        self.assertEqual(service.calculate("saved", "CHN", target), base)
+        repo.load_local_pc_references.return_value = {}
+        repo.local_cache_revision.return_value = 3
+        self.assertEqual(service.calculate("a", "CHN", target), base)
+        repo.load_prodmemo_mysql.assert_called_once()
+
+    def test_save_pc_matches_region_and_id_after_interleaved_calculations(self):
+        service = make_service()
+        self._empty_pool(service)
+        first = pnl([0, 1, 3, 6])
+        service.calculate("a", "CHN", first)
+        service.calculate("b", "CHN", pnl([0, 2, 3, 7]))
+        service.calculate("c", "GLB", pnl([0, 3, 5, 6]))
+        for key, region in [("c", "CHN"), ("other", "GLB")]:
+            with self.assertRaisesRegex(ValueError, "尚无目标"):
+                service.save_pc(key, region, 0.8)
+        service._repo.upsert_pc.assert_not_called()
+        service.save_pc("a", "chn", 0.8)
+        alpha = {"id": "a", "settings": {"region": "CHN"}}
+        service._repo.upsert_pc.assert_called_once_with("account", "a", alpha, first, 0.8)
+        service._repo.load_local_cache.return_value = ({}, {}, [(alpha, first, 0.8)])
+        self.assertEqual(service.calculate("a", "CHN", first)["prod_lower_bound"], 0.8)
+        self.assertEqual(service.status()["pools"]["GLB"]["reference_count"], 0)
+
+    def test_change_during_load_is_detected_on_next_calculation(self):
+        service = make_service()
+        self._empty_pool(service)
+        repo = service._repo
+        repo.prodmemo_cache_revision.return_value = (1, 1, 1)
+
+        def load(account, region):
+            repo.prodmemo_cache_revision.return_value = (1, 1, 2)
+            return {}, {}, [], 0, 0
+
+        repo.load_prodmemo_mysql.side_effect = load
+        service._ensure_pool("CHN")
+        service._ensure_pool("CHN")
+        self.assertEqual(repo.load_prodmemo_mysql.call_count, 2)
+
+    def test_calculate_prefers_fresh_database_pnl_over_process_cache(self):
+        """浏览器同步了新 PnL 时，旧进程缓存不能覆盖数据库。"""
+        service = make_service()
+        old = pnl([0, 3, 5, 6])
+        fresh = pnl([0, 1, 3, 6])
+        service._pnl_cache[("CHN", "target")] = old
+        service._repo.load_prodmemo_mysql.return_value = (
+            {"peer": {"id": "peer", "stage": "OS", "settings": {"region": "CHN"}}},
+            {"target": fresh, "peer": fresh},
+            [],
+            1,
+            0,
+        )
+
+        result = service.calculate("target", "CHN")
+
+        self.assertAlmostEqual(result["self"], 1.0)
+        sampled = dict(old, downsampled=True)
+        self.assertEqual(service.calculate("target", "CHN", sampled)["self"], 1.0)
+        self.assertEqual(service.calculate("target", "CHN", old)["self"], -1.0)
+
+    def test_pool_supplements_peers_when_prodmemo_personal_empty(self):
+        """ProdMemo 个人镜像为空（sync 只写本地缓存）时，本地已提交 Alpha 必须补成 peer。"""
+        service = make_service()
+        shared = ({"settings": {"region": "CHN"}}, pnl([0, 2, 6, 12]), 0.8)
+        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 684)
+        local_alpha = {"id": "a1", "settings": {"region": "CHN"}, "stage": "OS"}
+        service._repo.load_local_personal.return_value = (
+            {"a1": local_alpha},
+            {"a1": pnl([1, 2, 3, 4])},
+            [],
+        )
+
+        alphas, pnls, references = service._ensure_pool("CHN")
+
+        self.assertEqual(list(alphas), ["a1"])
+        self.assertIn("a1", pnls)
+        self.assertEqual(len(references), 1)
+
+    def test_pool_skips_local_personal_when_prodmemo_pool_is_empty(self):
+        """ProdMemo 无数据时回退到 local_correlation_cache 整池，不再重复合并个人。"""
         service = make_service()
         service._repo.load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
         service._repo.load_local_cache.return_value = ({}, {}, [("ref", pnl([1, 2]), 0.7)])
@@ -104,11 +283,11 @@ class ServiceTests(unittest.TestCase):
         _alphas, _pnls, references = service._ensure_pool("USA")
 
         self.assertEqual(len(references), 1)
-        service._repo.load_personal_pc_references.assert_not_called()
+        service._repo.load_local_personal.assert_not_called()
 
     def _empty_pool(self, service: CorrelationService) -> None:
         service._repo.load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
-        service._repo.load_personal_pc_references.return_value = []
+        service._repo.load_local_personal.return_value = ({}, {}, [])
         service._repo.load_local_cache.return_value = ({}, {}, [])
 
     def test_calculate_uses_provided_pnl_without_fetching_upstream(self):

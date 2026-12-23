@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 from array import array
+from bisect import bisect_right
 from datetime import datetime, timedelta
 from functools import lru_cache
 
@@ -19,9 +20,9 @@ from .constants import POWER_POOL
 
 
 @lru_cache(maxsize=8192)
-def _valid_pnl_date(date: str) -> str:
-    datetime.strptime(date, "%Y-%m-%d")
-    return date
+def _pnl_day(date: str) -> int:
+    # 同一地区数万条参考曲线重复使用交易日，加载时只解析每个日期一次。
+    return datetime.strptime(date, "%Y-%m-%d").toordinal()
 
 
 def _json_value(value):
@@ -39,7 +40,8 @@ def _series(data):
         if not isinstance(row, list) or len(row) < 2 or row[1] is None:
             continue
         try:
-            date = _valid_pnl_date(str(row[0])[:10])
+            date = str(row[0])[:10]
+            _pnl_day(date)
             value = float(row[1])
             if math.isfinite(value):
                 values[date] = value
@@ -57,10 +59,10 @@ def _compact_series(data):
         if not isinstance(row, list) or len(row) < 2 or row[1] is None:
             continue
         try:
-            date = _valid_pnl_date(str(row[0])[:10])
+            day = _pnl_day(str(row[0])[:10])
             value = float(row[1])
             if math.isfinite(value):
-                values[datetime.strptime(date, "%Y-%m-%d").toordinal()] = value
+                values[day] = value
         except (ValueError, TypeError):
             continue
     days = array("i", sorted(values))
@@ -93,7 +95,7 @@ def _pearson(left, right):
     return covariance / denominator if denominator else None
 
 
-def calculate(target_pnl, target_id, region, alphas, pnls, references=()):
+def calculate(target_pnl, target_id, region, alphas, pnls, references=(), *, local_pc=None):
     target = _compact_series(target_pnl)
     if len(target[0]) < 2 or not region:
         raise ValueError("目标 Alpha 地区或 PnL 不足")
@@ -114,11 +116,13 @@ def calculate(target_pnl, target_id, region, alphas, pnls, references=()):
             pools.append(_compact_series(pnls[key]))
         if alpha.get("stage") == "OS" or is_pool:
             self_peers.append(_compact_series(pnls[key]))
-    refs = [
-        (_compact_series(pnl), pc)
-        for alpha, pnl, pc in references
-        if str((alpha.get("settings") or {}).get("region") or "").upper() == region
-    ]
+    refs = []
+    known_ids = set()
+    for alpha, pnl, pc in references:
+        if str((alpha.get("settings") or {}).get("region") or "").upper() == region:
+            refs.append((_compact_series(pnl), pc))
+            if alpha.get("id"):
+                known_ids.add(alpha["id"])
     end_dt = datetime.fromordinal(target[0][-1])
     try:
         start = end_dt.replace(year=end_dt.year - 4)
@@ -127,15 +131,34 @@ def calculate(target_pnl, target_id, region, alphas, pnls, references=()):
     start = start.toordinal()
     end = target[0][-1]
 
-    def correlations(items):
+    # 本地实测 PC 只补充下界。按目标交易日检查完整性，剔除错配、重复和目标自身。
+    # 不能把补充曲线的日期并入镜像日历，否则旧参考的前向填充也会改变。
+    extra = []
+    if local_pc:
+        begin = bisect_right(target[0], start)
+        target_days = target[0][begin:]
+        for key, (curve, pc) in local_pc.items():
+            if key == target_id or key in known_ids or not math.isfinite(pc) or not -1 <= pc <= 1:
+                continue
+            days = curve[0]
+            first = bisect_right(days, start)
+            if (begin and not first) or days[first:bisect_right(days, end)] != target_days:
+                continue
+            if key in pnls and _compact_series(pnls[key]) != curve:
+                continue
+            extra.append((curve, pc))
+
+    def correlations(items, supplements=()):
         curves = [target, *items]
         dates = np.array(sorted({day for days, _ in curves for day in days}), dtype=np.int32)
         target_returns = _aligned_returns(target, dates, start, end)
-        return [_pearson(target_returns, _aligned_returns(item, dates, start, end)) for item in items]
+        return [_pearson(target_returns, _aligned_returns(item, dates, start, end))
+                for item in (*items, *supplements)]
 
     pool = [round(v, 4) for v in correlations(pools) if v is not None and math.isfinite(v)]
     self_corr = [round(v, 4) for v in correlations(self_peers) if v is not None and math.isfinite(v)]
-    prod_corrs = correlations([item for item, _ in refs])
+    prod_corrs = correlations([item for item, _ in refs], [item for item, _ in extra])
+    refs.extend(extra)
     bounds = []
     for corr, (_, pc) in zip(prod_corrs, refs):
         if corr is None or not math.isfinite(corr) or not math.isfinite(pc):
