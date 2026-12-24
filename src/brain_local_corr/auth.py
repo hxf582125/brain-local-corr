@@ -243,6 +243,7 @@ def account_id(session, *, log=None, refresh_session=None) -> str:
 def submitted_alphas(session, cancel_event=None, *, log=None, refresh_session=None):
     alphas = {}
     before = None
+    count = 0
     while True:
         window = []
         for offset in range(0, 1000, 100):

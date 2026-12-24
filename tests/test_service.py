@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 from brain_local_corr import auth
@@ -24,7 +25,7 @@ def make_service() -> CorrelationService:
     )
     service = CorrelationService(config, session=Mock())
     service._repo = Mock()
-    service._repo.load_local_pc_references.return_value = {}
+    cast(Any, service._repo).load_local_pc_references.return_value = {}
     service._account = "account"
     return service
 
@@ -33,7 +34,7 @@ class ServiceTests(unittest.TestCase):
     def test_cache_submitted_updates_cache_and_snapshot_together(self):
         alpha = {"id": "new-alpha", "settings": {"region": "USA"}, "stage": "OS"}
         service = make_service()
-        service._repo.read_snapshot_ids.return_value = ["old-alpha"]
+        cast(Any, service._repo).read_snapshot_ids.return_value = ["old-alpha"]
 
         with (
             patch.object(auth, "account_id", return_value="account"),
@@ -43,17 +44,17 @@ class ServiceTests(unittest.TestCase):
             result = service.cache_submitted("new-alpha", prod_corr=0.61)
 
         self.assertTrue(result["ok"])
-        service._repo.ensure_schema.assert_called_once()
-        service._repo.upsert_cached_alpha.assert_called_once()
+        cast(Any, service._repo).ensure_schema.assert_called_once()
+        cast(Any, service._repo).upsert_cached_alpha.assert_called_once()
         cached_alpha, cached_pnl = (
-            service._repo.upsert_cached_alpha.call_args.args[1],
-            service._repo.upsert_cached_alpha.call_args.args[3],
+            cast(Any, service._repo).upsert_cached_alpha.call_args.args[1],
+            cast(Any, service._repo).upsert_cached_alpha.call_args.args[3],
         )
         self.assertEqual(cached_alpha, "new-alpha")
         self.assertEqual(json.loads(json.dumps(cached_pnl)), pnl([1, 2]))
-        service._repo.replace_snapshot.assert_called_once_with("account", ["old-alpha", "new-alpha"])
+        cast(Any, service._repo).replace_snapshot.assert_called_once_with("account", ["old-alpha", "new-alpha"])
 
-        personal = service._repo.upsert_prodmemo_personal.call_args.args
+        personal = cast(Any, service._repo).upsert_prodmemo_personal.call_args.args
         self.assertEqual(personal[0], "account")
         self.assertEqual(personal[1], "USA")
         self.assertEqual(personal[2], "new-alpha")
@@ -63,7 +64,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_sync_keeps_successful_downloads_without_publishing_incomplete_snapshot(self):
         service = make_service()
-        service._repo.existing_cache_state.return_value = {}
+        cast(Any, service._repo).existing_cache_state.return_value = {}
         alphas = {key: {"id": key} for key in ("unavailable", "ready")}
 
         with (
@@ -76,18 +77,18 @@ class ServiceTests(unittest.TestCase):
 
         self.assertEqual(fetch.call_count, 2)
         self.assertEqual([call.args[1] for call in fetch.call_args_list], list(alphas))
-        self.assertEqual(service._repo.upsert_sync_alpha.call_count, 1)
-        self.assertEqual(service._repo.upsert_sync_alpha.call_args.args[1], "ready")
-        service._repo.replace_snapshot.assert_not_called()
+        self.assertEqual(cast(Any, service._repo).upsert_sync_alpha.call_count, 1)
+        self.assertEqual(cast(Any, service._repo).upsert_sync_alpha.call_args.args[1], "ready")
+        cast(Any, service._repo).replace_snapshot.assert_not_called()
 
     def test_sync_noop_skips_writes_and_keeps_pool(self):
         """无新增/无 PnL 缺失且清单一致时，sync 应直接跳过写库与清池。"""
         service = make_service()
         alphas = {"a1": {"id": "a1", "settings": {"region": "CHN"}}}
-        service._repo.existing_cache_state.return_value = {
+        cast(Any, service._repo).existing_cache_state.return_value = {
             "a1": (json.dumps(alphas["a1"]), True)
         }
-        service._repo.read_snapshot_ids.return_value = ["a1"]
+        cast(Any, service._repo).read_snapshot_ids.return_value = ["a1"]
         # 预置一个内存池，验证不会被清空
         service._pools["CHN"] = ({}, {}, [], "prodmemo_mysql")
 
@@ -100,8 +101,8 @@ class ServiceTests(unittest.TestCase):
 
         self.assertTrue(result["skipped"])
         fetch.assert_not_called()
-        service._repo.upsert_sync_alpha.assert_not_called()
-        service._repo.replace_snapshot.assert_not_called()
+        cast(Any, service._repo).upsert_sync_alpha.assert_not_called()
+        cast(Any, service._repo).replace_snapshot.assert_not_called()
         self.assertIn("CHN", service._pools)
 
     def test_pool_merges_personal_pc_references_from_local_cache(self):
@@ -109,8 +110,8 @@ class ServiceTests(unittest.TestCase):
         service = make_service()
         shared = ({"settings": {"region": "USA"}}, pnl([0, 2, 6, 12]), 0.8)
         personal = ({"id": "known", "settings": {"region": "USA"}}, pnl([0, 1, 3, 6]), 0.9)
-        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 1)
-        service._repo.load_local_personal.return_value = (
+        cast(Any, service._repo).load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 1)
+        cast(Any, service._repo).load_local_personal.return_value = (
             {"known": personal[0]},
             {"known": personal[1]},
             [personal],
@@ -119,7 +120,7 @@ class ServiceTests(unittest.TestCase):
         alphas, pnls, references = service._ensure_pool("USA")
 
         self.assertEqual(references, [shared])
-        service._repo.load_local_pc_references.return_value = {
+        cast(Any, service._repo).load_local_pc_references.return_value = {
             "USA": {"known": (_compact_series(personal[1]), 0.9)}
         }
         result = service.calculate("unseen", "USA", personal[1])
@@ -128,12 +129,12 @@ class ServiceTests(unittest.TestCase):
         # 本地个人 Alpha 也应补成 peer
         self.assertIn("known", alphas)
         self.assertIn("known", pnls)
-        service._repo.load_local_personal.assert_called_once_with("account", "USA")
+        cast(Any, service._repo).load_local_personal.assert_called_once_with("account", "USA")
 
     def test_pool_reloads_after_external_prodmemo_update(self):
         """已缓存的地区在桥接新增 Power Pool 和原地改 PC 后都必须看到新值。"""
         service = make_service()
-        repo = service._repo
+        repo: Any = service._repo
         target = pnl([0, 1, 3, 6])
         old = {"id": "old", "settings": {"region": "CHN"}, "stage": "OS"}
         new = {"id": "new", "settings": {"region": "CHN"}, "stage": "OS",
@@ -164,21 +165,21 @@ class ServiceTests(unittest.TestCase):
         service = make_service()
         target = pnl([0, 1, 3, 6])
         peer = {"id": "peer", "settings": {"region": "CHN"}, "stage": "OS"}
-        service._repo.load_prodmemo_mysql.return_value = (
+        cast(Any, service._repo).load_prodmemo_mysql.return_value = (
             {"peer": peer}, {"peer": target}, [(peer, target, 0.69)], 1, 0
         )
-        service._repo.load_local_pc_references.return_value = {
+        cast(Any, service._repo).load_local_pc_references.return_value = {
             "CHN": {"peer": (_compact_series(target), 0.9), "target": (_compact_series(target), 0.91)}
         }
         self.assertEqual(service.calculate("target", "CHN", target)["prod_lower_bound"], 0.69)
         service.save_pc("target", "chn", 0.91)
         self.assertEqual(service.calculate("target", "CHN", target)["prod_lower_bound"], 0.69)
         self.assertEqual(service.status()["pools"]["CHN"]["reference_count"], 1)
-        service._repo.load_prodmemo_mysql.assert_called_once()
+        cast(Any, service._repo).load_prodmemo_mysql.assert_called_once()
 
     def test_new_pc_tightens_only_the_bound_without_reloading_mirror(self):
         service = make_service()
-        repo = service._repo
+        repo: Any = service._repo
         target = pnl([0, 1, 3, 6])
         peer = {"id": "p", "settings": {"region": "CHN"}, "stage": "OS",
                 "classifications": ["POWER_POOL:POWER_POOL_ELIGIBLE"]}
@@ -212,18 +213,18 @@ class ServiceTests(unittest.TestCase):
         for key, region in [("c", "CHN"), ("other", "GLB")]:
             with self.assertRaisesRegex(ValueError, "尚无目标"):
                 service.save_pc(key, region, 0.8)
-        service._repo.upsert_pc.assert_not_called()
+        cast(Any, service._repo).upsert_pc.assert_not_called()
         service.save_pc("a", "chn", 0.8)
         alpha = {"id": "a", "settings": {"region": "CHN"}}
-        service._repo.upsert_pc.assert_called_once_with("account", "a", alpha, first, 0.8)
-        service._repo.load_local_cache.return_value = ({}, {}, [(alpha, first, 0.8)])
+        cast(Any, service._repo).upsert_pc.assert_called_once_with("account", "a", alpha, first, 0.8)
+        cast(Any, service._repo).load_local_cache.return_value = ({}, {}, [(alpha, first, 0.8)])
         self.assertEqual(service.calculate("a", "CHN", first)["prod_lower_bound"], 0.8)
         self.assertEqual(service.status()["pools"]["GLB"]["reference_count"], 0)
 
     def test_change_during_load_is_detected_on_next_calculation(self):
         service = make_service()
         self._empty_pool(service)
-        repo = service._repo
+        repo: Any = service._repo
         repo.prodmemo_cache_revision.return_value = (1, 1, 1)
 
         def load(account, region):
@@ -241,7 +242,7 @@ class ServiceTests(unittest.TestCase):
         old = pnl([0, 3, 5, 6])
         fresh = pnl([0, 1, 3, 6])
         service._pnl_cache[("CHN", "target")] = old
-        service._repo.load_prodmemo_mysql.return_value = (
+        cast(Any, service._repo).load_prodmemo_mysql.return_value = (
             {"peer": {"id": "peer", "stage": "OS", "settings": {"region": "CHN"}}},
             {"target": fresh, "peer": fresh},
             [],
@@ -260,9 +261,9 @@ class ServiceTests(unittest.TestCase):
         """ProdMemo 个人镜像为空（sync 只写本地缓存）时，本地已提交 Alpha 必须补成 peer。"""
         service = make_service()
         shared = ({"settings": {"region": "CHN"}}, pnl([0, 2, 6, 12]), 0.8)
-        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 684)
+        cast(Any, service._repo).load_prodmemo_mysql.return_value = ({}, {}, [shared], 0, 684)
         local_alpha = {"id": "a1", "settings": {"region": "CHN"}, "stage": "OS"}
-        service._repo.load_local_personal.return_value = (
+        cast(Any, service._repo).load_local_personal.return_value = (
             {"a1": local_alpha},
             {"a1": pnl([1, 2, 3, 4])},
             [],
@@ -277,18 +278,18 @@ class ServiceTests(unittest.TestCase):
     def test_pool_skips_local_personal_when_prodmemo_pool_is_empty(self):
         """ProdMemo 无数据时回退到 local_correlation_cache 整池，不再重复合并个人。"""
         service = make_service()
-        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
-        service._repo.load_local_cache.return_value = ({}, {}, [("ref", pnl([1, 2]), 0.7)])
+        cast(Any, service._repo).load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
+        cast(Any, service._repo).load_local_cache.return_value = ({}, {}, [("ref", pnl([1, 2]), 0.7)])
 
         _alphas, _pnls, references = service._ensure_pool("USA")
 
         self.assertEqual(len(references), 1)
-        service._repo.load_local_personal.assert_not_called()
+        cast(Any, service._repo).load_local_personal.assert_not_called()
 
     def _empty_pool(self, service: CorrelationService) -> None:
-        service._repo.load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
-        service._repo.load_local_personal.return_value = ({}, {}, [])
-        service._repo.load_local_cache.return_value = ({}, {}, [])
+        cast(Any, service._repo).load_prodmemo_mysql.return_value = ({}, {}, [], 0, 0)
+        cast(Any, service._repo).load_local_personal.return_value = ({}, {}, [])
+        cast(Any, service._repo).load_local_cache.return_value = ({}, {}, [])
 
     def test_calculate_uses_provided_pnl_without_fetching_upstream(self):
         """调用方传入有效 PnL 时直接计算，不再回源平台。"""
@@ -341,6 +342,7 @@ class ServiceTests(unittest.TestCase):
         s1, s2 = Mock(), Mock()
         with patch.object(auth, "create_session", side_effect=[s1, s2]) as create:
             first = service._get_session()
+            assert service._session_created_at is not None
             service._session_created_at -= 3600  # 拨到 TTL 之外
             second = service._get_session()
 

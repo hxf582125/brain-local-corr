@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -19,7 +21,7 @@ class CalculateRequest(BaseModel):
     region: str = Field(..., min_length=1)
     # 调用方已从平台取回的 PnL（{"records": [[date, value], ...]}）；
     # 传入且序列有效时直接用于计算，不再回源，避免重复消耗账号配额。
-    pnl: dict | None = Field(default=None)
+    pnl: dict[str, Any] | None = Field(default=None)
     include_local_pc: bool = True
 
 
@@ -65,25 +67,25 @@ def create_app(config: AppConfig | None = None, service: CorrelationService | No
         service = CorrelationService(config)
 
     @app.get("/health")
-    def health() -> dict:
+    def health() -> dict[str, Any]:
         return {"status": "ok"}
 
     @app.get("/correlation/status")
-    def status() -> dict:
+    def status() -> dict[str, Any]:
         try:
             return service.status()
         except Exception as exc:
             raise _map_exc(exc)
 
     @app.post("/correlation/calculate")
-    def calculate(request: CalculateRequest) -> dict:
+    def calculate(request: CalculateRequest) -> dict[str, Any]:
         try:
             return service.calculate(request.alpha_id, request.region, request.pnl, include_local_pc=request.include_local_pc)
         except Exception as exc:
             raise _map_exc(exc)
 
     @app.post("/correlation/references/save")
-    def save_reference(request: SaveReferenceRequest) -> dict:
+    def save_reference(request: SaveReferenceRequest) -> dict[str, Any]:
         try:
             service.save_pc(request.alpha_id, request.region, request.value)
             return {"ok": True, "alpha_id": request.alpha_id, "region": request.region, "value": request.value}
@@ -91,14 +93,14 @@ def create_app(config: AppConfig | None = None, service: CorrelationService | No
             raise _map_exc(exc)
 
     @app.post("/correlation/alpha/cache")
-    def cache_alpha(request: CacheAlphaRequest) -> dict:
+    def cache_alpha(request: CacheAlphaRequest) -> dict[str, Any]:
         try:
             return service.cache_submitted(request.alpha_id, request.prod_corr)
         except Exception as exc:
             raise _map_exc(exc)
 
     @app.post("/correlation/sync")
-    def sync(request: SyncRequest) -> dict:
+    def sync(request: SyncRequest) -> dict[str, Any]:
         try:
             return service.sync(refresh=request.refresh)
         except Exception as exc:

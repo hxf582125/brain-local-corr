@@ -37,11 +37,11 @@ def configure(level: str | int = "INFO") -> None:
 
 def _patch_uvicorn() -> None:
     try:
-        import uvicorn
+        from uvicorn.config import LOGGING_CONFIG
     except Exception:  # noqa: BLE001 - 未安装 uvicorn 时静默跳过（如纯 stdio 场景）
         return
 
-    formatters = uvicorn.config.LOGGING_CONFIG.get("formatters", {})
+    formatters = LOGGING_CONFIG.get("formatters", {})
     default = formatters.get("default")
     if default is not None:
         default["fmt"] = "%(asctime)s %(levelprefix)s %(message)s"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from typing import Any
 
 from .config import load_config
 from .logging_setup import configure as configure_logging
@@ -29,9 +30,9 @@ def _add_mcp_parser(sub) -> argparse.ArgumentParser:
     return mcp_parser
 
 
-def _mcp_kwargs(args: argparse.Namespace) -> dict:
+def _mcp_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     transport = args.transport or os.getenv("MCP_TRANSPORT", "stdio").strip() or "stdio"
-    kwargs: dict = {"transport": transport}
+    kwargs: dict[str, Any] = {"transport": transport}
     if transport == "stdio":
         return kwargs
 

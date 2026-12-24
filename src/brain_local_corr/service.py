@@ -12,6 +12,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from typing import Any, Callable, TypeGuard
 
 import requests
 
@@ -22,6 +23,12 @@ from .constants import ALPHA_DETAIL_PATH, API
 from .repository import Repository
 
 _logger = logging.getLogger(__name__)
+
+# JSON 反序列化后的 PnL / Alpha 详情结构，键固定为字符串，值随平台返回而定。
+_Pnl = dict[str, Any]
+_Alpha = dict[str, Any]
+_Revision = tuple[Any, ...]
+_Pool = tuple[dict[str, _Alpha], dict[str, _Pnl], list[Any], str]
 
 # 回源并发：限制同时在途的上游 PnL 请求数，避免多槽并发把账号小时配额打满。
 _SOURCE_MAX_CONCURRENT = 1
@@ -35,27 +42,27 @@ class CorrelationService:
         config: AppConfig,
         session: requests.Session | None = None,
         refresh_session=None,
-        log=None,
+        log: Callable[..., object] | None = None,
     ):
         self._config = config
         self._repo = Repository(config.db)
         self._external_session = session
         self._refresh_session = refresh_session
-        self._log = log or _logger.info
+        self._log: Callable[..., object] = log or _logger.info
         self._session: requests.Session | None = None
         # 自建会话的创建时刻（monotonic）；用于到期前主动重建，注入的外部会话不管生命周期。
         self._session_created_at: float | None = None
         self._account: str | None = None
         # region -> (alphas, pnls, references, source)
-        self._pools: dict[str, tuple[dict, dict, list, str]] = {}
+        self._pools: dict[str, _Pool] = {}
         # 按加载前的数据库版本标记池，只有依赖本地兜底数据的池才记录本地版本。
-        self._pool_revisions: dict[str, tuple] = {}
+        self._pool_revisions: dict[str, _Revision] = {}
         # 个人 PC 的变化只刷新补充曲线，不重新加载数万条共享参考。
         self._pc_lock = threading.Lock()
-        self._pc_revision = None
-        self._pc_by_region: dict[str, dict] = {}
+        self._pc_revision: _Revision | None = None
+        self._pc_by_region: dict[str, dict[str, Any]] = {}
         # 仅保存成功计算过的目标供回写。限制引用数，避免长期保留调用方传入的大曲线。
-        self._targets: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self._targets: OrderedDict[tuple[str, str], _Pnl] = OrderedDict()
         # 保护上面几份共享可变状态；临界区只做内存读写，池加载/计算/IO 在锁外。
         self._lock = threading.RLock()
         # 同一地区只允许一个线程加载，避免大查询占满连接池。
@@ -63,7 +70,7 @@ class CorrelationService:
         # 回源并发闸门：同一时刻只允许一个上游 PnL 请求在途。
         self._source_semaphore = threading.Semaphore(_SOURCE_MAX_CONCURRENT)
         # 进程内短期缓存本次已取到的 PnL（不落库），一批内重复预检直接命中。
-        self._pnl_cache: dict[tuple[str, str], dict] = {}
+        self._pnl_cache: dict[tuple[str, str], _Pnl] = {}
         # alpha_id -> 限流熔断截止时间（monotonic 秒），期间不再回源。
         self._circuit: dict[str, float] = {}
 
@@ -120,7 +127,7 @@ class CorrelationService:
 
     # ---- 池加载 ----
 
-    def _local_pc(self, region: str) -> dict:
+    def _local_pc(self, region: str) -> dict[str, Any]:
         account = self.account()
         with self._pc_lock:
             revision = self._repo.local_cache_revision(account)
@@ -131,7 +138,7 @@ class CorrelationService:
                 self._pc_revision = revision
             return self._pc_by_region.get(region, {})
 
-    def _ensure_pool(self, region: str) -> tuple[dict, dict, list]:
+    def _ensure_pool(self, region: str) -> tuple[dict[str, _Alpha], dict[str, _Pnl], list[Any]]:
         region = region.upper()
         account = self.account()
         with self._lock:
@@ -182,7 +189,7 @@ class CorrelationService:
     # ---- 读：计算 ----
 
     @staticmethod
-    def _valid_pnl(data) -> bool:
+    def _valid_pnl(data: object) -> TypeGuard[_Pnl]:
         if not isinstance(data, dict) or data.get("downsampled") is True:
             # 平台 MCP 的展示用抽样曲线缺少大多数交易日，不能当作完整日频曲线。
             return False
@@ -196,7 +203,9 @@ class CorrelationService:
             raise auth.UpstreamRateLimited(f"{alpha_id} 处于限流冷却期，稍后重试")
         self._circuit.pop(alpha_id, None)
 
-    def calculate(self, alpha_id: str, region: str, pnl: dict | None = None, *, include_local_pc: bool = True) -> dict:
+    def calculate(
+        self, alpha_id: str, region: str, pnl: _Pnl | None = None, *, include_local_pc: bool = True
+    ) -> dict[str, Any]:
         region_norm = region.strip().upper()
         key = (region_norm, alpha_id)
         started = time.perf_counter()
@@ -211,7 +220,8 @@ class CorrelationService:
         del previous_pool
 
         # 调用方显式传入优先。桥接同步的新 PnL 优先于此前回源的进程缓存。
-        target = None
+        target: _Pnl | None = None
+        target_source = "upstream"
         for source, candidate in (
             ("provided", pnl), ("local", pnls.get(alpha_id)), ("memory", self._pnl_cache.get(key))
         ):
@@ -242,6 +252,10 @@ class CorrelationService:
                 raise
             fetch_ms = (time.perf_counter() - fetch_start) * 1000
 
+        # 上游回源可能返回非法结构；显式断言既保证后续写入的类型，也避免脏数据进入缓存。
+        if not isinstance(target, dict):
+            raise ValueError(f"{alpha_id} 未获得有效 PnL 数据")
+
         calc_start = time.perf_counter()
         result = calculate(target, alpha_id, region_norm, alphas, pnls, references, local_pc=local_pc)
         with self._lock:
@@ -261,7 +275,7 @@ class CorrelationService:
         )
         return result
 
-    def status(self) -> dict:
+    def status(self) -> dict[str, Any]:
         with self._lock:
             pools = {
                 region: {"alpha_count": len(alphas), "reference_count": len(references), "source": source}
@@ -293,7 +307,7 @@ class CorrelationService:
 
     # ---- 写：提交成功后入缓存 ----
 
-    def cache_submitted(self, alpha_id: str, prod_corr: float | None = None) -> dict:
+    def cache_submitted(self, alpha_id: str, prod_corr: float | None = None) -> dict[str, Any]:
         account = self.account()
         session = self._get_session()
         alpha = auth.get_json(
@@ -321,9 +335,12 @@ class CorrelationService:
         except (TypeError, ValueError):
             platform_pc = None
         if platform_pc is None:
-            metrics = alpha.get("metrics") if isinstance(alpha.get("metrics"), dict) else {}
+            metrics = alpha.get("metrics")
+            if not isinstance(metrics, dict):
+                metrics = {}
             try:
-                platform_pc = float(metrics.get("prodCorrelation"))
+                raw_pc = metrics.get("prodCorrelation")
+                platform_pc = float(raw_pc) if raw_pc is not None else None
             except (TypeError, ValueError):
                 platform_pc = None
         if platform_pc is not None and not math.isfinite(platform_pc):
@@ -354,7 +371,7 @@ class CorrelationService:
 
     # ---- 写：全量/增量同步 ----
 
-    def sync(self, refresh: bool = False, cancel_event=None) -> dict:
+    def sync(self, refresh: bool = False, cancel_event=None) -> dict[str, Any]:
         account = self.account()
         session = self._get_session()
         self._repo.ensure_schema()

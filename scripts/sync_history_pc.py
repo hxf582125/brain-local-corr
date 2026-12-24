@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 # 允许直接 `python scripts/sync_history_pc.py` 运行。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -23,7 +24,7 @@ from brain_local_corr.config import load_config  # noqa: E402
 from brain_local_corr.repository import Repository  # noqa: E402
 
 
-def _missing_pcs(repo: Repository, account: str) -> list[dict]:
+def _missing_pcs(repo: Repository, account: str) -> list[dict[str, Any]]:
     with repo.engine.connect() as conn:
         rows = conn.execute(
             text(

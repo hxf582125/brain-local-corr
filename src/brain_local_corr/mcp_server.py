@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver import MCPServer
@@ -64,7 +64,8 @@ def _summarize_params(method: str, params: Any) -> str:
         return ""
     if method == "tools/call":
         tool = params.get("name")
-        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        raw_args = params.get("arguments")
+        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
         parts = [f"tool={tool}"]
         for key in _LOG_PARAM_KEYS:
             if key in args and args[key] is not None:
@@ -103,7 +104,7 @@ def build_server(service: CorrelationService) -> MCPServer:
 
     @server.tool()
     def calculate_correlation(
-        alpha_id: str, region: str, pnl: dict | None = None, include_local_pc: bool = True
+        alpha_id: str, region: str, pnl: dict[str, Any] | None = None, include_local_pc: bool = True
     ) -> dict[str, Any]:
         """计算目标 Alpha 的本地相关性。
 
@@ -214,7 +215,7 @@ def build_server(service: CorrelationService) -> MCPServer:
 
 def run_mcp(
     config: AppConfig | None = None,
-    transport: str = "stdio",
+    transport: Literal["stdio", "sse", "streamable-http"] = "stdio",
     **kwargs: Any,
 ) -> None:
     """构造内核并启动 MCP server，退出前释放数据库连接。

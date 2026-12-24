@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from typing import Any
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import ProgrammingError
@@ -155,9 +156,9 @@ class Repository:
     # ---- ProdMemo 镜像读取（个人行 + 全局共享参考）----
 
     def load_prodmemo_mysql(self, account: str, region: str):
-        alphas: dict = {}
-        pnls: dict = {}
-        references: list = []
+        alphas: dict[str, dict[str, Any]] = {}
+        pnls: dict[str, dict[str, Any]] = {}
+        references: list[Any] = []
         shared_count = 0
         personal_count = 0
         try:
@@ -259,7 +260,7 @@ class Repository:
                 raise
             return None
 
-    def load_local_pc_references(self, account: str) -> dict:
+    def load_local_pc_references(self, account: str) -> dict[str, dict[str, Any]]:
         """只读取当前账号带实测 PC 的行，按地区缓存紧凑曲线，跨地区检查历史串写。"""
         curves = {}
         owners = {}
@@ -325,9 +326,9 @@ class Repository:
         - ``alphas`` / ``pnls``：仅取快照清单内的已提交 Alpha，供 peer 池使用；
         - ``references``：带 ``prod_corr`` 的行，供 ``prod_lower_bound`` 计算。
         """
-        alphas: dict = {}
-        pnls: dict = {}
-        references: list = []
+        alphas: dict[str, dict[str, Any]] = {}
+        pnls: dict[str, dict[str, Any]] = {}
+        references: list[Any] = []
         try:
             with self.engine.connect() as conn:
                 rows = conn.execute(
@@ -362,14 +363,12 @@ class Repository:
             if row_region != region.upper():
                 continue
             pnl = _json_value(row.pnl_json) if row.pnl_json else None
-            has_pnl = isinstance(pnl, dict) and isinstance(pnl.get("records"), list)
-
-            if has_pnl and (snapshot_ids is None or row.alpha_id in snapshot_ids):
-                alphas[row.alpha_id] = alpha
-                pnls[row.alpha_id] = pnl
-
-            if has_pnl and row.prod_corr is not None and -1 <= row.prod_corr <= 1:
-                references.append((alpha, pnl, row.prod_corr))
+            if isinstance(pnl, dict) and isinstance(pnl.get("records"), list):
+                if snapshot_ids is None or row.alpha_id in snapshot_ids:
+                    alphas[row.alpha_id] = alpha
+                    pnls[row.alpha_id] = pnl
+                if row.prod_corr is not None and -1 <= row.prod_corr <= 1:
+                    references.append((alpha, pnl, row.prod_corr))
         return alphas, pnls, references
 
     def load_local_cache(self, account: str):
@@ -415,7 +414,9 @@ class Repository:
 
     # ---- 写入：全量同步 ----
 
-    def upsert_sync_alpha(self, account: str, alpha_id: str, alpha: dict, pnl: dict | None) -> None:
+    def upsert_sync_alpha(
+        self, account: str, alpha_id: str, alpha: dict[str, Any], pnl: dict[str, Any] | None
+    ) -> None:
         with self.engine.begin() as conn:
             conn.execute(
                 text(
@@ -468,7 +469,9 @@ class Repository:
             return json.loads(snapshot.alpha_json)
         return []
 
-    def upsert_cached_alpha(self, account: str, alpha_id: str, alpha: dict, pnl: dict) -> None:
+    def upsert_cached_alpha(
+        self, account: str, alpha_id: str, alpha: dict[str, Any], pnl: dict[str, Any]
+    ) -> None:
         with self.engine.begin() as conn:
             conn.execute(
                 text(
@@ -493,8 +496,8 @@ class Repository:
         account: str,
         region: str,
         alpha_id: str,
-        alpha: dict,
-        pnl: dict,
+        alpha: dict[str, Any],
+        pnl: dict[str, Any],
         pc: float | None,
     ) -> None:
         with self.engine.begin() as conn:
@@ -523,7 +526,9 @@ class Repository:
 
     # ---- 写入：手动回写已知 PC ----
 
-    def upsert_pc(self, account: str, alpha_id: str, alpha: dict, pnl: dict, value: float) -> None:
+    def upsert_pc(
+        self, account: str, alpha_id: str, alpha: dict[str, Any], pnl: dict[str, Any], value: float
+    ) -> None:
         with self.engine.begin() as conn:
             conn.execute(
                 text(

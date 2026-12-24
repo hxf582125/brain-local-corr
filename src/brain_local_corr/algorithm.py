@@ -12,6 +12,7 @@ from array import array
 from bisect import bisect_right
 from datetime import datetime, timedelta
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -29,12 +30,14 @@ def _json_value(value):
     return json.loads(value) if isinstance(value, (str, bytes, bytearray)) else value
 
 
-def _series(data):
+def _series(data: Any) -> pd.Series:
     if isinstance(data, tuple) and len(data) == 2 and all(isinstance(part, array) for part in data):
         dates, values = data
         return pd.Series(values, index=[datetime.fromordinal(day).strftime("%Y-%m-%d") for day in dates])
     if isinstance(data, pd.Series):
         return data
+    if not isinstance(data, dict):
+        raise ValueError("PnL 数据格式无效")
     values = {}
     for row in data.get("records", []):
         if not isinstance(row, list) or len(row) < 2 or row[1] is None:
@@ -50,11 +53,15 @@ def _series(data):
     return pd.Series(values, dtype=float).sort_index()
 
 
-def _compact_series(data):
+def _compact_series(data: Any) -> tuple[array[Any], array[Any]]:
     if isinstance(data, tuple) and len(data) == 2 and all(isinstance(part, array) for part in data):
         return data
+    if not isinstance(data, (dict, pd.Series)):
+        raise ValueError("PnL 数据格式无效")
     values = {}
-    records = [[date, value] for date, value in data.items()] if isinstance(data, pd.Series) else data.get("records", [])
+    records: list[Any] = (
+        [[date, value] for date, value in data.items()] if isinstance(data, pd.Series) else data.get("records", [])
+    )
     for row in records:
         if not isinstance(row, list) or len(row) < 2 or row[1] is None:
             continue
