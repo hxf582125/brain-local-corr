@@ -1,67 +1,95 @@
 # brain-local-corr
 
-WorldQuant BRAIN 本地相关性独立服务：可复用内核包 + 常驻 HTTP API。
+WorldQuant BRAIN 本地相关性独立服务：可复用 Python 内核 + 常驻 HTTP API + MCP 工具服务。
 从旧项目「全部获取工具」剥离，代码完全独立，只读写本能力依赖的两张 MySQL 缓存表，
 不关联业务结果表，不带 GUI。
 
-## 环境
+**当前运行方式：Docker Compose 以同一镜像起两个常驻容器**，HTTP 接口与 MCP 服务分离部署：
 
-- conda 环境：`brain-local-corr`（Python 3.12）
-- 依赖：`requirements.txt`
+| 服务 | 端口 | 启动命令 | 用途 |
+| --- | --- | --- | --- |
+| `brain-local-corr` | `8900` | `python -m brain_local_corr.cli serve` | FastAPI REST 接口，地址 `http://<host>:8900` |
+| `brain-local-corr-mcp` | `8901` | `python -m brain_local_corr.cli mcp --transport streamable-http --host 0.0.0.0 --port 8901` | MCP HTTP 端点 `/mcp`，地址 `http://<host>:8901/mcp`，供 agent 接入 |
+
+两套接口共用同一套 `CorrelationService` 内核与同一批 MySQL 缓存表，但运行在独立容器中，
+内存参考池各自维护、互不共享。`.env` 中的凭据在容器启动时注入，不进入镜像。
+
+## 快速开始（Docker，当前部署方式）
+
+### 前置条件
+
+- Docker 与 Docker Compose；
+- 宿主机 MySQL 的 `brain_local` 库，且存在允许容器来源连入的最小权限账号（如 `brain_local@'%'`）；
+  `root@localhost` 只能本机回环登录，容器无法连入；
+- 项目根目录的 `.env`：
 
 ```bash
-conda activate brain-local-corr
-cp .env.example .env   # 填写 MySQL 与 BRAIN 凭据
-pip install -r requirements.txt
+cp .env.example .env   # 填写 DB_USER / DB_PASSWORD / DB_NAME 与 BRAIN_EMAIL / BRAIN_PASSWORD
 ```
 
-## 运行
+`.env` 中的 `DB_HOST=localhost` 仅供本机裸跑；compose 对两个服务均覆盖为 `host.docker.internal`，
+并配置 `host-gateway` 让容器访问宿主机 MySQL。密码填明文即可，特殊字符由代码统一 URL 编码
+（`.dockerignore` 已排除 `.env`，不会打进镜像）。
 
-### 命令行入口
+### 启动
+
+在项目根目录执行：
 
 ```bash
-# 启动常驻 HTTP 服务（子命令缺省时即 serve，监听 0.0.0.0:8900）
-python -m brain_local_corr.cli serve
-
-# 直接执行一次缓存同步后退出
-python -m brain_local_corr.cli sync            # 增量：只补库中缺失的 PnL
-python -m brain_local_corr.cli sync --refresh   # 全量：重新拉取全部已提交 Alpha 的 PnL
-
-# 以 MCP 服务暴露工具（默认 stdio，供 agent 子进程拉起）
-python -m brain_local_corr.cli mcp
-python -m brain_local_corr.cli mcp --transport streamable-http --port 8901
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-| 子命令 | 参数 | 说明 |
-| --- | --- | --- |
-| `serve` | 无 | 启动 FastAPI + uvicorn 常驻服务，地址/端口取 `.env` 的 `SERVICE_HOST` / `SERVICE_PORT` |
-| `sync` | `--refresh`（可选标志） | 一次性同步本地缓存；不带标志为增量，带标志为全量重取 PnL；失败时退出码为 1 |
-| `mcp` | `--transport` / `--host` / `--port` / `--path`（均可选） | 启动 MCP 服务；传输方式取 `MCP_TRANSPORT`（默认 `stdio`），HTTP 传输的地址/端口/路径取 `MCP_HOST` / `MCP_PORT` / `MCP_STREAMABLE_HTTP_PATH` |
+两个服务均设置 `restart: always`。实际容器名随 compose 项目目录而定：在 `deploy/` 目录启动时项目名为 `deploy`，
+对应 `deploy-brain-local-corr-1`（8900）与 `deploy-brain-local-corr-mcp-1`（8901）；在项目根目录用 `-f` 启动时项目名为 `brain-local-corr`。
+两种启动方式操作的是同一份 `deploy/docker-compose.yml`。
 
-### Python 内核
+只跑 REST 时可单独启动 `docker compose -f deploy/docker-compose.yml up -d brain-local-corr`。
 
-不经过 HTTP，可在其他 Python 项目中直接 import 内核（出入参均为普通 dict / 数据结构，不绑定 Web 框架）：
+### agent 接入 MCP（streamable-http）
 
-```python
-from brain_local_corr import load_config, CorrelationService
+容器常驻后，客户端直接连 `http://<host>:8901/mcp`，无需各自拉起子进程。
 
-service = CorrelationService(load_config())
-try:
-    result = service.calculate(alpha_id, region)   # -> {"pool", "self", "prod_lower_bound"}
-finally:
-    service.close()
+**Claude Code**
+
+```bash
+# 用户级（所有项目可见）
+claude mcp add --transport http brain-local-corr http://localhost:8901/mcp --scope user
+
+# 或项目级（写入 .mcp.json）
+claude mcp add --transport http brain-local-corr http://localhost:8901/mcp --scope project
 ```
 
-`CorrelationService` 主要方法：
+手动写入项目级 `.mcp.json`：
 
-| 方法 | 签名 | 说明 |
-| --- | --- | --- |
-| `calculate` | `calculate(alpha_id, region, pnl=None, *, include_local_pc=True)` | 计算本地相关性，返回 `{"pool", "self", "prod_lower_bound"}`，含义同 `/correlation/calculate` |
-| `status` | `status() -> dict` | 返回账号与各 region 内存池状态，结构同 `/correlation/status` |
-| `save_pc` | `save_pc(alpha_id: str, region: str, value: float) -> None` | 回写平台实测 PC；需先调用过 `calculate` |
-| `cache_submitted` | `cache_submitted(alpha_id: str, prod_corr: float | None = None) -> dict` | 提交成功后回写 Alpha/PnL 缓存，返回 `{"ok", "alpha_id", "region", "cached", "mirror_warning"}` |
-| `sync` | `sync(refresh: bool = False) -> dict` | 全量/增量同步，返回 `{"ok", "synced", "refresh"}` |
-| `close` | `close() -> None` | 释放数据库连接，进程退出前调用 |
+```json
+{
+  "mcpServers": {
+    "brain-local-corr": {
+      "type": "http",
+      "url": "http://localhost:8901/mcp"
+    }
+  }
+}
+```
+
+**Codex**（`~/.codex/config.toml`，Windows 在 `%USERPROFILE%\.codex\config.toml`）：
+
+```toml
+experimental_use_rmcp_client = true
+
+[mcp_servers.brain-local-corr]
+url = "http://localhost:8901/mcp"
+```
+
+远程部署时将 `localhost` 替换为实际宿主机地址。
+
+### 常用启停
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build   # 启动 / 重建
+docker compose -f deploy/docker-compose.yml logs -f         # 跟随两个服务的日志
+docker compose -f deploy/docker-compose.yml down            # 停止
+```
 
 ## HTTP 接口
 
@@ -69,7 +97,7 @@ finally:
 
 ### 通用约定
 
-- **基础地址**：`http://<host>:8900`（本机裸跑即 `http://localhost:8900`）。
+- **基础地址**：`http://<host>:8900`（本机即 `http://localhost:8900`）。
 - **错误响应**：业务错误统一为 `{"error": {"code": "<错误码>", "message": "<说明>"}}`：
 
   | HTTP 状态码 | `code` | 含义 |
@@ -321,23 +349,20 @@ curl -X POST http://localhost:8900/correlation/sync \
 
 ## MCP 接口（agent 工具）
 
-除常驻 HTTP 外，同一套 `CorrelationService` 内核还以 MCP server 暴露，供 agent 直接作为工具调用。工具与上面的 HTTP 接口一一对应，出入参与错误口径一致，不重复业务逻辑，读写同一批 MySQL 缓存表。
+同一套 `CorrelationService` 内核以 MCP server 暴露，供 agent 直接作为工具调用。当前容器以 `streamable-http` 常驻，端点为 `http://<host>:8901/mcp`；工具与 HTTP 接口一一对应，出入参与错误口径一致，不重复业务逻辑，读写同一批 MySQL 缓存表。
 
-### 启动方式
+### 传输方式
 
-```bash
-# 默认 stdio：agent 以子进程方式拉起，本地工具调用首选
-python -m brain_local_corr.cli mcp
+| | streamable-http（当前 Docker 部署） | stdio（本机开发调试可选） |
+| --- | --- | --- |
+| 进程形态 | 容器常驻，客户端连 URL | 客户端拉起子进程，用完即退 |
+| 适用 | 多客户端共享、容器 / 远程部署 | 本机单个 agent 调用、开发调试 |
+| 配置 | `url` | `command` / `args` / `cwd` / `env` |
+| 内存池 | 常驻实例，池在进程内复用 | 每次拉起都是全新实例 |
 
-# 远程 / 容器场景：切换为 streamable-http（端口默认 8901，路径默认 /mcp）
-python -m brain_local_corr.cli mcp --transport streamable-http --port 8901 --path /mcp
-```
+传输方式与连接参数取 `.env`：`MCP_TRANSPORT`（`stdio` / `sse` / `streamable-http`，默认 `stdio`）、`MCP_HOST`、`MCP_PORT`、`MCP_STREAMABLE_HTTP_PATH`、`MCP_SSE_PATH`；命令行参数优先于环境变量。容器通过 compose `command` 显式指定 `--transport streamable-http --host 0.0.0.0 --port 8901`，因此不受 `.env` 中 `MCP_TRANSPORT=stdio` 影响。`sse` 为旧版 HTTP 传输，保留兼容；新接入优先用 `streamable-http`。
 
-传输方式与连接参数取 `.env`：`MCP_TRANSPORT`（`stdio` / `sse` / `streamable-http`，默认 `stdio`）、`MCP_HOST`、`MCP_PORT`、`MCP_STREAMABLE_HTTP_PATH`、`MCP_SSE_PATH`；命令行参数优先于环境变量。
-
-### 客户端配置：stdio（本地子进程）
-
-stdio 模式下客户端把本服务作为子进程拉起，工作目录需为项目根目录（以便读到 `.env`、`src` 与缓存配置）：
+可选的本地 stdio 配置（仅在本机裸跑、不经 Docker 时使用，工作目录需为项目根目录以读取 `.env` 与 `src`）：
 
 ```json
 {
@@ -353,60 +378,6 @@ stdio 模式下客户端把本服务作为子进程拉起，工作目录需为�
 ```
 
 也可用 `conda run -n brain-local-corr python -m brain_local_corr.cli mcp` 作为启动命令；凭据仍走项目根目录的 `.env`，不在配置里明文填写。
-
-### 客户端配置：HTTP（streamable-http）
-
-服务常驻后，客户端通过 URL 接入，不必各自拉起子进程，适合多 agent / 多客户端共享、容器或远程部署。先启动 HTTP 服务：
-
-```bash
-python -m brain_local_corr.cli mcp --transport streamable-http --host 0.0.0.0 --port 8901 --path /mcp
-# 或在 .env 设 MCP_TRANSPORT=streamable-http 后直接 python -m brain_local_corr.cli mcp
-```
-
-接入地址为 `http://<host>:8901/mcp`。
-
-**Claude Code**
-
-```bash
-# 用户级（所有项目可见）
-claude mcp add --transport http brain-local-corr http://localhost:8901/mcp --scope user
-
-# 或项目级（写入 .mcp.json）
-claude mcp add --transport http brain-local-corr http://localhost:8901/mcp --scope project
-```
-
-手动写入项目级 `.mcp.json`：
-
-```json
-{
-  "mcpServers": {
-    "brain-local-corr": {
-      "type": "http",
-      "url": "http://localhost:8901/mcp"
-    }
-  }
-}
-```
-
-**Codex**（`~/.codex/config.toml`，Windows 在 `%USERPROFILE%\.codex\config.toml`）：
-
-```toml
-experimental_use_rmcp_client = true
-
-[mcp_servers.brain-local-corr]
-url = "http://localhost:8901/mcp"
-```
-
-### 两种传输怎么选
-
-| | stdio | streamable-http |
-| --- | --- | --- |
-| 进程形态 | 客户端拉起子进程，用完即退 | 服务常驻，客户端连 URL |
-| 适用 | 本机单个 agent 调用、开发调试 | 多客户端共享、容器 / 远程部署、常驻服务 |
-| 配置 | `command` / `args` / `cwd` / `env` | `url` |
-| 内存池 | 每次拉起都是全新实例 | 常驻实例，池在进程内复用 |
-
-`sse` 为旧版 HTTP 传输，保留兼容；新接入优先用 `streamable-http`。
 
 ### 工具清单
 
@@ -472,25 +443,63 @@ url = "http://localhost:8901/mcp"
 
 `code` 与 HTTP 层一致：`BAD_REQUEST` 参数/业务校验失败，`CACHE_NOT_READY` 缓存尚未同步或不完整，`UPSTREAM_BRAIN` 上游 BRAIN 不可用，`UPSTREAM_RATE_LIMITED` 上游 429 限流（退避后重试或降级）。MCP 不以 HTTP 状态码表达，仅用上述错误码字符串区分。
 
-> MCP 进程内持有一份内核实例，内存池按 region 缓存，生命周期随进程结束；stdio 每次拉起都是全新实例，streamable-http 则常驻。与 HTTP 服务之间不共享内存池，各自从 MySQL 缓存加载。
+> 每个进程内持有一份内核实例，内存池按 region 缓存，生命周期随进程结束。HTTP 容器（8900）与 MCP 容器（8901）是两个独立进程，各自从 MySQL 缓存加载池，不共享内存池；因此 `save_reference_pc` 依赖的「同一进程最近计算目标」以及 `/correlation/status` 的池状态，均只对调用所在的那一个容器有效。
 
-## 部署
+## 本地裸跑（开发调试）
+
+不作为生产运行方式；如需脱离 Docker 直接调试，使用 conda 环境 `brain-local-corr`（Python 3.12）：
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d --build
+conda activate brain-local-corr
+cp .env.example .env   # 本机裸跑时 DB_HOST=localhost，填写 MySQL 与 BRAIN 凭据
+pip install -r requirements.txt
 ```
 
-compose 起两个复用同一镜像的常驻服务：
+### 命令行入口
 
-| 服务 | 端口 | 启动命令 | 用途 |
-| --- | --- | --- | --- |
-| `brain-local-corr` | `8900` | 默认 `serve` | FastAPI REST 接口 |
-| `brain-local-corr-mcp` | `8901` | `mcp --transport streamable-http` | MCP HTTP 端点 `/mcp`，供 agent 接入 |
+```bash
+# 启动常驻 HTTP 服务（子命令缺省时即 serve，监听 0.0.0.0:8900）
+python -m brain_local_corr.cli serve
 
-- 容器内通过 `host.docker.internal` 访问宿主机 MySQL（compose 已覆盖 `DB_HOST`，`.env` 里的 `localhost` 仅用于本机裸跑）；
-- MySQL 需有一个允许容器来源连入的账号（如 `brain_local@'%'`），仅授权 `brain_local` 库；`root@localhost` 只能本机回环登录，容器无法连入；
-- 凭据走 `.env`，不进代码包；密码填明文，特殊字符由代码统一编码；
-- MCP `stdio` 在本机 agent 侧以子进程拉起、无需容器；容器内默认以独立 `brain-local-corr-mcp` 服务跑 `streamable-http`（8901）。只跑 REST 时可单独 `docker compose up -d brain-local-corr`。
+# 直接执行一次缓存同步后退出
+python -m brain_local_corr.cli sync            # 增量：只补库中缺失的 PnL
+python -m brain_local_corr.cli sync --refresh   # 全量：重新拉取全部已提交 Alpha 的 PnL
+
+# 以 MCP 服务暴露工具（默认 stdio，供 agent 子进程拉起）
+python -m brain_local_corr.cli mcp
+python -m brain_local_corr.cli mcp --transport streamable-http --port 8901
+```
+
+| 子命令 | 参数 | 说明 |
+| --- | --- | --- |
+| `serve` | 无 | 启动 FastAPI + uvicorn 常驻服务，地址/端口取 `.env` 的 `SERVICE_HOST` / `SERVICE_PORT` |
+| `sync` | `--refresh`（可选标志） | 一次性同步本地缓存；不带标志为增量，带标志为全量重取 PnL；失败时退出码为 1 |
+| `mcp` | `--transport` / `--host` / `--port` / `--path`（均可选） | 启动 MCP 服务；传输方式取 `MCP_TRANSPORT`（默认 `stdio`），HTTP 传输的地址/端口/路径取 `MCP_HOST` / `MCP_PORT` / `MCP_STREAMABLE_HTTP_PATH` |
+
+### Python 内核
+
+不经过 HTTP，可在其他 Python 项目中直接 import 内核（出入参均为普通 dict / 数据结构，不绑定 Web 框架）：
+
+```python
+from brain_local_corr import load_config, CorrelationService
+
+service = CorrelationService(load_config())
+try:
+    result = service.calculate(alpha_id, region)   # -> {"pool", "self", "prod_lower_bound"}
+finally:
+    service.close()
+```
+
+`CorrelationService` 主要方法：
+
+| 方法 | 签名 | 说明 |
+| --- | --- | --- |
+| `calculate` | `calculate(alpha_id, region, pnl=None, *, include_local_pc=True)` | 计算本地相关性，返回 `{"pool", "self", "prod_lower_bound"}`，含义同 `/correlation/calculate` |
+| `status` | `status() -> dict` | 返回账号与各 region 内存池状态，结构同 `/correlation/status` |
+| `save_pc` | `save_pc(alpha_id: str, region: str, value: float) -> None` | 回写平台实测 PC；需先调用过 `calculate` |
+| `cache_submitted` | `cache_submitted(alpha_id: str, prod_corr: float \| None = None) -> dict` | 提交成功后回写 Alpha/PnL 缓存，返回 `{"ok", "alpha_id", "region", "cached", "mirror_warning"}` |
+| `sync` | `sync(refresh: bool = False) -> dict` | 全量/增量同步，返回 `{"ok", "synced", "refresh"}` |
+| `close` | `close() -> None` | 释放数据库连接，进程退出前调用 |
 
 ## 运维与验证
 
@@ -498,13 +507,13 @@ compose 起两个复用同一镜像的常驻服务：
 
 **1. 容器状态**
 
-```powershell
+```bash
 docker compose -f deploy/docker-compose.yml ps
 ```
 
-`STATUS` 列为 `Up` 表示进程在跑；若为 `Exited` / `Restarting`，看日志定位。
+`brain-local-corr`（8900）与 `brain-local-corr-mcp`（8901）两行 `STATUS` 均为 `Up`；若为 `Exited` / `Restarting`，看日志定位。
 
-**2. 健康检查**（最直接的程序存活验证）
+**2. HTTP 健康检查**（最直接的程序存活验证）
 
 ```bash
 curl http://localhost:8900/health
@@ -516,23 +525,36 @@ curl http://localhost:8900/health
 Invoke-WebRequest http://localhost:8900/health -UseBasicParsing
 ```
 
-**3. 启动日志**
+**3. MCP 端点探活**（验证 streamable-http 已就绪）
 
-```powershell
-docker compose -f deploy/docker-compose.yml logs --tail 30
+```bash
+curl -i -X POST http://localhost:8901/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}'
 ```
 
-正常应看到 `Application startup complete.` 与 `Uvicorn running on http://0.0.0.0:8900`。
+返回 `200 OK`，`content-type: text/event-stream`，响应体 `serverInfo.name` 为 `brain-local-corr`。
 
-**4. 端口监听**
+**4. 启动日志**（两个服务分别查看）
 
-```powershell
-Get-NetTCPConnection -LocalPort 8900 -State Listen
+```bash
+docker compose -f deploy/docker-compose.yml logs --tail 30 brain-local-corr
+docker compose -f deploy/docker-compose.yml logs --tail 30 brain-local-corr-mcp
 ```
 
-能看到 `8900` 处于 Listen 即端口已暴露。
+HTTP 正常应看到 `Application startup complete.` 与 `Uvicorn running on http://0.0.0.0:8900`；
+MCP 正常应看到 `[mcp]` 请求日志与 `POST /mcp HTTP/1.1" 200 OK`。
 
-**5. 路由清单**
+**5. 端口监听**
+
+```powershell
+Get-NetTCPConnection -LocalPort 8900,8901 -State Listen
+```
+
+能看到 `8900` 与 `8901` 均处于 Listen 即端口已暴露。
+
+**6. 路由清单**
 
 ```bash
 curl http://localhost:8900/openapi.json
@@ -540,34 +562,27 @@ curl http://localhost:8900/openapi.json
 
 `paths` 中应包含 `/health`、`/correlation/status`、`/correlation/calculate`、`/correlation/references/save`、`/correlation/alpha/cache`、`/correlation/sync`。
 
-**6. 数据库连通**（容器内执行）
+**7. 数据库连通**（容器内执行）
 
-```powershell
+```bash
 docker compose -f deploy/docker-compose.yml exec brain-local-corr python -c "from brain_local_corr.config import load_config; from brain_local_corr.repository import Repository; from sqlalchemy import text; r=Repository(load_config().db); c=r.engine.connect(); print(c.execute(text('SELECT 1')).scalar()); r.close()"
 ```
 
-输出 `1` 即容器到宿主机 MySQL 连通正常。
+输出 `1` 即容器到宿主机 MySQL 连通正常；MCP 容器可用同样命令把服务名换成 `brain-local-corr-mcp`。
 
-**7. 业务状态**
+**8. 业务状态**
 
 ```bash
 curl http://localhost:8900/correlation/status
 ```
 
-**常用启停**
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d --build   # 启动 / 重建
-docker compose -f deploy/docker-compose.yml logs -f         # 跟随日志
-docker compose -f deploy/docker-compose.yml down             # 停止
-```
-
-判断优先级：`ps` 为 `Up` → `/health` 返回 ok → 日志出现 `startup complete`，三条满足即服务正常启动。
+判断优先级：`ps` 两个服务均为 `Up` → `/health` 返回 ok → MCP `initialize` 返回 200 → 日志出现 `startup complete`，四条满足即双服务正常启动。
 
 日志中以下提示可忽略：
 
 - `No supported WebSocket library detected`：纯 HTTP 服务，不需要 WebSocket；
 - `GET / 404 Not Found`：根路径无根页面（不带 GUI），属正常；
+- MCP 容器偶发的 `WebSocket / 403`：客户端探测根路径 WebSocket，非业务请求；
 - slim 镜像不含 `ps` 命令，容器内查进程会报找不到，不代表进程异常。
 
 ## 边界
@@ -575,8 +590,8 @@ docker compose -f deploy/docker-compose.yml down             # 停止
 - 数据源只有 MySQL：`local_correlation_cache`、`prodmemo_mysql_cache`；
 - 采用 `prodmemo_mysql_cache` 的个人及共享镜像。只按当前账号、当前地区的已提交 Alpha 计算 Pool 和 Self。共享参考只参与 PC 下界。缺少已提交个人镜像时才补入本地已提交候选。下界默认另用本地 PC 补充。镜像完全为空时使用本地清单。
 - 不读、不写 `alpha_results` 等业务表；不引入本地快照 / pickle / pkl 文件；
-- 单账号；本期不鉴权，仅分发代码/镜像，不暴露本机服务入口；
+- 单账号；HTTP 与 MCP 端点均不鉴权，当前通过 Docker 暴露宿主机 `8900` / `8901` 端口，仅应在可信内网使用；
 - 每个地区分别检查镜像行数、最大 ID、来源哈希和 PC。桥接更新 `source_hash` 时，即使条数没变也能触发重新加载。没有哈希的旧记录按内容检查。本地补充参考独立检查更新时间、清单和 PC，刷新时无需重载共享镜像。同步确有变更时清空内存池，空跑保留缓存。
-- HTTP 与 MCP 两套接口共用同一内核与两张缓存表，行为口径一致；不同进程之间不共享内存池，各自从 MySQL 缓存加载；
+- HTTP 与 MCP 两套接口共用同一内核与两张缓存表，行为口径一致；不同容器/进程之间不共享内存池，各自从 MySQL 缓存加载；
 - 历史缺失 PC 由独立脚本 `scripts/sync_history_pc.py` 回填，不在服务调用链路内；
 - 会话：服务端自登录会话受 TTL 管理并在 401 / 会话失效类 429 时自动重建；上游原始状态码、限流余量与响应体摘要会写入日志与异常 message，避免只留下一个笼统的 502。
